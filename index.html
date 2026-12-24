@@ -1,406 +1,562 @@
 <!DOCTYPE html>
 <html lang="tr">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>Parmak Kâşifi</title>
-<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.js" crossorigin="anonymous"></script>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Parmakla Küp Atölyesi</title>
 <style>
-*{box-sizing:border-box;margin:0}
-html,body{height:100%;background:#14213d;color:#fdf0d5;font:700 14px "Courier New",monospace;overflow:hidden}
-body{display:flex;flex-direction:column;padding-bottom:env(safe-area-inset-bottom)}
-#stage{flex:1;position:relative;min-height:0;overflow:hidden}
-video,canvas{position:absolute;inset:0;width:100%;height:100%}
-video{object-fit:cover;transform:scaleX(-1)}
-canvas{image-rendering:pixelated;touch-action:none}
-#msg{position:absolute;left:8px;right:8px;top:48px;text-align:center;pointer-events:none;text-shadow:2px 2px #000}
-nav{display:flex;flex-wrap:wrap;gap:6px;padding:8px;justify-content:center}
-button{font:inherit;color:#fdf0d5;background:#2b3a67;border:2px solid #fdf0d5;box-shadow:3px 3px #000;padding:8px 10px}
-button.on{background:#f4a259;color:#14213d}
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { overflow: hidden; background: #14213d; color: #fff; font: 14px system-ui, sans-serif; touch-action: none; }
+  video, canvas { position: fixed; inset: 0; width: 100%; height: 100%; }
+  video { object-fit: cover; transform: scaleX(-1); }   /* aynalama */
+  #gl { pointer-events: none; }
+  #status, #panel { position: fixed; z-index: 2; background: #14213dd9; border-radius: 12px; }
+  #status { top: 12px; left: 12px; padding: 10px 16px; max-width: min(460px, 70vw); }
+  #mode { font-size: 20px; font-weight: 700; color: #ffd166; }
+  #panel { right: 12px; bottom: 12px; padding: 10px; display: grid; gap: 6px; width: 190px; }
+  button { padding: 9px; border: 0; border-radius: 8px; background: #fff; color: #14213d; font-weight: 600; cursor: pointer; }
+  button:focus-visible { outline: 3px solid #ffd166; }
 </style>
 </head>
 <body>
-<div id="stage">
-  <video id="video" playsinline muted></video>
-  <canvas id="game"></canvas>
-  <div id="msg">Kamerayı başlat ya da ekrana parmağınla platform çiz.</div>
+<video id="video" autoplay playsinline muted></video>
+<canvas id="gl"></canvas>
+<canvas id="draw"></canvas>
+<div id="status" aria-live="polite"><div id="mode"></div><div id="hint"></div></div>
+<div id="panel">
+  <button id="bCam">Kamerayı başlat (V)</button>
+  <button id="bLine">Çizgiyi düzleştir (S)</button>
+  <button id="bSquare">Kare yap ve doldur (K)</button>
+  <button id="bCube">Kübe çevir (C)</button>
+  <button id="bHouse">Örnek ev (E)</button>
+  <button id="bReset">Sıfırla (R)</button>
 </div>
-<nav>
-  <button id="cam">Kamera Başlat</button>
-  <button id="learn">Arka planı öğren</button>
-  <button id="ht" class="on">El takibi: açık</button>
-  <button id="reset">Sıfırla</button>
-  <button data-mode="draw" class="on">Çiz</button>
-  <button data-mode="finger">Parmak engeli</button>
-  <button id="addR">Ödül ekle</button>
-  <button id="addB">Engel ekle</button>
-</nav>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.js" crossorigin="anonymous"></script>
 <script>
-"use strict";
-const $=id=>document.getElementById(id);
-const video=$("video"), canvas=$("game"), g=canvas.getContext("2d");
-const H=270, C=6;               // oyun yüksekliği ve katı ızgara hücresi
-let W, cols, rows, groundY=H-18;
-let mask, objHeat, hand, background=null, learnAt=0;
+'use strict';
+const $ = id => document.getElementById(id);
+const video = $('video'), cv = $('draw'), ctx = cv.getContext('2d');
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+let W, H;
 
-/* ---------- Boyutlandırma ---------- */
-function resize(){
-  const r=$("stage").getBoundingClientRect();
-  W=Math.max(150,Math.round(H*r.width/r.height));
-  canvas.width=W; canvas.height=H;
-  cols=Math.ceil(W/C); rows=Math.ceil(H/C);
-  mask=new Uint8Array(cols*rows); hand=new Uint8Array(cols*rows);
-  objHeat=new Float32Array(cols*rows); background=null;
-  if(stream) learnAt=performance.now()+3000;
+/* ---------- Three.js: z=0 düzleminde 1 birim = 1 piksel ---------- */
+const renderer = new THREE.WebGLRenderer({ canvas: $('gl'), alpha: true, antialias: true });
+const scene = new THREE.Scene(), camera = new THREE.PerspectiveCamera(45, 1, 1, 10000);
+scene.add(new THREE.AmbientLight(0xffffff, .55));
+const light = new THREE.DirectionalLight(0xffffff, .7);
+light.position.set(-1, 2, 3); scene.add(light);
+let cube = null, objects = [], armed = true;
+// Tüm cisimler aynı bakış açısında durur; böylece yüzeyler birbirine tam oturur
+const TILT = new THREE.Quaternion().setFromEuler(new THREE.Euler(.4, -.5, 0));
+const unit = () => Math.round(Math.min(W, H) * .07);
+const step = v => Math.max(2, Math.round(v / unit())) * unit();   // ortak ölçü birimi
+
+function resize() {
+  W = cv.width = innerWidth; H = cv.height = innerHeight;
+  renderer.setSize(W, H, false);
+  camera.aspect = W / H;
+  camera.position.z = H / 2 / Math.tan(THREE.MathUtils.degToRad(22.5));
+  camera.updateProjectionMatrix();
+}
+addEventListener('resize', resize); resize();
+
+/* ---------- Uygulama durumu ---------- */
+let mode, strokes, current, square, pull, box, grab, lock, hover, still, offFrames;
+// Parmak / fare girdisi
+const finger = { x: 0, y: 0, seen: false, draw: false, pinch: false, depth: 1, spread: 1, mouse: false, grip: { x: 0, y: 0 }, q: new THREE.Quaternion() };
+let spaceDown = false;
+
+function reset() {
+  mode = 'draw'; strokes = []; current = square = pull = box = grab = lock = hover = still = null;
+  offFrames = 0;
+  objects.concat(cube || []).forEach(o => scene.remove(o));
+  objects = []; cube = null;
+}
+reset();
+
+/* ---------- Çizgi düzleştirme (Ramer-Douglas-Peucker) ---------- */
+function segDist(p, a, b) {
+  const dx = b.x - a.x, dy = b.y - a.y, l = dx * dx + dy * dy;
+  const t = l ? clamp(((p.x - a.x) * dx + (p.y - a.y) * dy) / l, 0, 1) : 0;
+  return Math.hypot(p.x - a.x - t * dx, p.y - a.y - t * dy);
+}
+function rdp(pts, eps) {
+  let max = 0, idx = 0;
+  for (let i = 1; i < pts.length - 1; i++) {
+    const d = segDist(pts[i], pts[0], pts[pts.length - 1]);
+    if (d > max) { max = d; idx = i; }
+  }
+  if (max <= eps) return [pts[0], pts[pts.length - 1]];
+  return rdp(pts.slice(0, idx + 1), eps).slice(0, -1).concat(rdp(pts.slice(idx), eps));
+}
+function extent(pts) {
+  const xs = pts.map(p => p.x), ys = pts.map(p => p.y);
+  return Math.hypot(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys));
+}
+function finishStroke() {
+  if (!current) return;
+  const pts = current; current = null;
+  if (pts.length < 3 || extent(pts) < 40) return;
+  strokes.push({ pts: rdp(pts, clamp(extent(pts) * .06, 10, 40)), orig: pts });
+  detectSquare();
 }
 
-/* ---------- Oyun durumu ---------- */
-let p, rewards, parts, stamps=[], score, count, dist, maxH, t=0;
-function reset(){
-  p={x:30,y:groundY,vy:0,ground:true,state:"run",anim:0};
-  rewards=[]; parts=[]; stamps=[]; score=count=dist=maxH=0; started=false; handLast=0;
-  spawn(5);
+/* ---------- Kare algılama ---------- */
+const cross = (o, a, b) => (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+function hull(points) {
+  const p = [...points].sort((a, b) => a.x - b.x || a.y - b.y);
+  const half = list => {
+    const h = [];
+    for (const q of list) {
+      while (h.length > 1 && cross(h[h.length - 2], h[h.length - 1], q) <= 0) h.pop();
+      h.push(q);
+    }
+    h.pop(); return h;
+  };
+  return half(p).concat(half([...p].reverse()));
 }
-function spawn(n){
-  for(let i=0;i<n;i++) rewards.push({
-    x:60+(W-80)*(i+Math.random())/n,
-    y:groundY-14-Math.random()*150,
-    type:Math.random()*3|0            // 0 sikke, 1 kristal, 2 enerji küresi
+const area = p => Math.abs(p.reduce((s, a, i) => {
+  const b = p[(i + 1) % p.length]; return s + a.x * b.y - b.x * a.y;
+}, 0)) / 2;
+
+// Çokgeni en az alan katan köşeleri atarak n köşeye indirir
+function reduce(poly, n) {
+  const q = [...poly];
+  while (q.length > n) {
+    const a = q.map((p, i) => Math.abs(cross(q[(i + q.length - 1) % q.length], p, q[(i + 1) % q.length])));
+    q.splice(a.indexOf(Math.min(...a)), 1);
+  }
+  return q;
+}
+const mean = a => a.reduce((x, y) => x + y, 0) / a.length;
+const centre = p => ({ x: mean(p.map(v => v.x)), y: mean(p.map(v => v.y)) });
+function build(type, points) {
+  const c = centre(points);
+  const xs = points.map(p => p.x), ys = points.map(p => p.y);
+  const bw = Math.max(...xs) - Math.min(...xs), bh = Math.max(...ys) - Math.min(...ys);
+  let kx = step(bw) / bw, ky = step(bh) / bh;
+  if (type === 'Daire' || type === 'Kare') kx = ky = step((bw + bh) / 2) / ((bw + bh) / 2);
+  let pts = points.map(p => ({ x: (p.x - c.x) * kx, y: (p.y - c.y) * ky }));
+  if (type === 'Üçgen') {
+    const w = bw * kx / 2, h = bh * ky / 2;
+    const up = points.filter(p => p.y < c.y).length < 2 ? 1 : -1;
+    pts = [{ x: 0, y: -h * up }, { x: w, y: h * up }, { x: -w, y: h * up }];
+  }
+  const sides = pts.map((p, i) => dist(p, pts[(i + 1) % pts.length]));
+  const r = mean(pts.map(p => Math.hypot(p.x, p.y)));
+  const depth = type === 'Daire' ? 2 * r : type === 'Üçgen' ? mean(sides) : Math.min(...sides);
+  return { type, x: c.x, y: c.y, pts, r, depth };
+}
+const circlePts = (x, y, r) => Array.from({ length: 48 }, (_, i) =>
+  ({ x: x + r * Math.cos(i / 48 * 6.283), y: y + r * Math.sin(i / 48 * 6.283) }));
+
+function fitShape(list) {
+  const all = list.flatMap(st => st.orig || st.pts), tol = Math.max(50, extent(all) * .15);
+  const ends = list.flatMap(st => [st.pts[0], st.pts[st.pts.length - 1]]);
+  if (!ends.every((e, i) => ends.some((f, j) => i !== j && dist(e, f) < tol))) return null;
+  const h = hull(all), A = area(h);
+  if (h.length < 3 || A < 2500) return null;
+  const P = h.reduce((t, p, i) => t + dist(p, h[(i + 1) % h.length]), 0);
+  if (12.566 * A / (P * P) > .86) {                       // yuvarlaklık
+    const c = centre(h), r = Math.sqrt(A / Math.PI);
+    return build('Daire', circlePts(c.x, c.y, r));
+  }
+  const tri = reduce(h, 3);
+  if (area(tri) / A > .83) return build('Üçgen', tri);
+  const q = reduce(h, 4);
+  if (q.length < 4 || area(q) / A < .8) return null;
+  let w = (dist(q[0], q[1]) + dist(q[2], q[3])) / 2, t = (dist(q[1], q[2]) + dist(q[3], q[0])) / 2;
+  let ang = Math.atan2(q[1].y - q[0].y, q[1].x - q[0].x);
+  const turns = Math.round(ang / (Math.PI / 2));
+  ang -= turns * Math.PI / 2;
+  if (turns % 2) [w, t] = [t, w];
+  const sq = Math.min(w, t) / Math.max(w, t) > .8;
+  if (sq) w = t = (w + t) / 2;
+  if (Math.abs(ang) < .35) ang = 0;
+  return build(sq ? 'Kare' : 'Dikdörtgen', rect(centre(q), w, t, ang));
+}
+function rect(c, w, h, ang) {
+  return [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([i, j]) => ({
+    x: c.x + i * w / 2 * Math.cos(ang) - j * h / 2 * Math.sin(ang),
+    y: c.y + i * w / 2 * Math.sin(ang) + j * h / 2 * Math.cos(ang) }));
+}
+function detectSquare() {
+  const found = fitShape(strokes.slice(-1)) || fitShape(strokes);
+  if (found) makeSquare(found);
+}
+function makeSquare(sh) {
+  cancelPull();
+  const n = unit() * 3, x = W / 2 + (objects.length % 3 - 1) * n * 1.6;
+  square = sh || build('Kare', rect({ x, y: H / 2 }, n, n, 0));
+  strokes = []; current = pull = box = grab = null; mode = 'filled';
+}
+const outline = () => square.pts.map(p => ({ x: square.x + p.x, y: square.y + p.y }));
+
+/* ---------- 2B şekilden 3B cisim ---------- */
+function cancelPull() {
+  if (cube && !objects.includes(cube)) scene.remove(cube);
+  cube = pull = null;
+}
+function buildMesh() {
+  if (cube && !objects.includes(cube)) scene.remove(cube);
+  cube = new THREE.Group(); scene.add(cube);
+  let geo;
+  if (square.type === 'Daire') geo = new THREE.SphereGeometry(square.r, 24, 16);
+  else {
+    const sh = new THREE.Shape(square.pts.map(p => new THREE.Vector2(p.x, -p.y)));
+    geo = new THREE.ExtrudeGeometry(sh, { depth: square.depth, bevelEnabled: false });
+    geo.translate(0, 0, -square.depth / 2);
+  }
+  const color = { Daire: 0xef476f, 'Üçgen': 0xffd166, Kare: 0x06d6a0, 'Dikdörtgen': 0x118ab2 }[square.type];
+  cube.add(new THREE.Mesh(geo, new THREE.MeshLambertMaterial({ color, transparent: true, opacity: .9 })));
+  cube.add(new THREE.LineSegments(new THREE.EdgesGeometry(geo), new THREE.LineBasicMaterial({ color: 0xffffff })));
+  cube.scale.set(1, 1, .01);
+  cube.position.set(square.x - W / 2, H / 2 - square.y, 0);
+}
+function makeCube() {
+  if (!square) makeSquare();
+  if (!pull) buildMesh();
+  cube.scale.set(1, 1, 1);
+  cube.quaternion.copy(TILT);
+  cube.position.z = -square.depth / 2;
+  cube.userData = { r: square.r, on: null, type: square.type };
+  objects.push(cube);
+  cube = square = pull = grab = null; mode = 'draw'; armed = false;
+}
+function onScreen(o) {
+  const k = camera.position.z / (camera.position.z - o.position.z);
+  return { x: W / 2 + o.position.x * k, y: H / 2 - o.position.y * k, k };
+}
+// Cismin bakış açısından arındırılmış en/boy/derinliği
+function sizeOf(o) {
+  const g = o.children[0].geometry; g.computeBoundingBox();
+  const q = TILT.clone().invert().multiply(o.quaternion);
+  const m = new THREE.Matrix4().compose(new THREE.Vector3(), q, o.scale);
+  return g.boundingBox.clone().applyMatrix4(m).getSize(new THREE.Vector3());
+}
+// Dönüş, boyut ve oranı geometriye işler: cisim dik ve ölçeği 1 olur
+function bake(o, f) {
+  const [mesh, edges] = o.children, g = mesh.geometry;
+  const q = TILT.clone().invert().multiply(o.quaternion);
+  g.applyMatrix4(new THREE.Matrix4().compose(new THREE.Vector3(), q, o.scale));
+  g.scale(f.x, f.y, f.z); g.computeBoundingBox();
+  edges.geometry.dispose(); edges.geometry = new THREE.EdgesGeometry(g);
+  o.quaternion.copy(TILT); o.scale.set(1, 1, 1);
+  const size = g.boundingBox.getSize(new THREE.Vector3());
+  o.userData.r = Math.max(size.x, size.y) / 2;
+  return size;
+}
+// Bırakınca: 90°'ye dikleşir; alttaki cisme göre oranlanıp çatı, kat ya da kapı/pencere olur
+function settle(o) {
+  const e = new THREE.Euler().setFromQuaternion(TILT.clone().invert().multiply(o.quaternion));
+  const q = v => Math.round(v / (Math.PI / 2)) * Math.PI / 2;
+  o.quaternion.copy(TILT).multiply(new THREE.Quaternion().setFromEuler(new THREE.Euler(q(e.x), q(e.y), q(e.z))));
+  o.scale.setScalar(Math.max(.5, Math.round(o.scale.x * 4) / 4));
+  let a = bake(o, new THREE.Vector3(1, 1, 1));
+  const inv = TILT.clone().invert();
+  let best = null;
+  objects.forEach(b => {
+    for (let p = b; p; p = p.userData.on) if (p === o || p.userData.face) return;
+    const bs = sizeOf(b), d = o.position.clone().sub(b.position).applyQuaternion(inv);
+    const small = a.x < bs.x * .55;
+    const face = small && b.userData.type !== 'Üçgen' && Math.abs(d.x) < bs.x / 2 && Math.abs(d.y) < bs.y * .4;
+    const gap = face ? 0 : Math.abs(d.y - (a.y + bs.y) / 2);
+    if (face || (Math.abs(d.x) < (a.x + bs.x) * .45 && d.y > 0 && gap < Math.max(90, bs.y * .5)))
+      if (!best || gap < best.gap) best = { b, bs, d, gap, small, face };
   });
-}
-function dust(x,y,color,n){
-  for(let i=0;i<n;i++) parts.push({x,y,vx:-30+Math.random()*40,vy:-Math.random()*40,life:.5,color});
-}
-
-/* ---------- Katı cisim sorguları ---------- */
-/* Sadece ÜST yüzeyler: [yMin,yMax] aralığındaki en yüksek basılabilir nokta */
-function surf(x,yMin,yMax){
-  let best=yMax>=groundY?groundY:null;
-  for(const dx of [-4,0,4]){
-    const i=(x+dx)/C|0;
-    if(i<0||i>=cols) continue;
-    for(let j=Math.max(0,Math.ceil(yMin/C));j<rows&&j*C<=yMax;j++)
-      if(mask[j*cols+i]){ if(best===null||j*C<best) best=j*C; break; }
+  o.userData.on = best && best.b;
+  o.userData.face = !!(best && best.face);
+  if (!best) return;
+  const { b, bs, d, small, face } = best, old = o.position.clone(), f = new THREE.Vector3(1, 1, 1);
+  const grid = v => Math.round(v / (bs.x / 8)) * (bs.x / 8);
+  let x = grid(d.x), y, z = 0;
+  if (face) {                                   // ön yüze ince kapı / pencere
+    f.z = unit() * .3 / a.z; a = bake(o, f);
+    x = clamp(x, (a.x - bs.x) / 2, (bs.x - a.x) / 2);
+    const floor = (a.y - bs.y) / 2;
+    y = d.y - floor < unit() ? floor : clamp(d.y, floor, -floor);
+    z = (bs.z + a.z) / 2;
+  } else {
+    if (!small) {                               // taban ölçüsüne oranla
+      const roof = o.userData.type === 'Üçgen', w = bs.x * (roof ? 1.12 : 1);
+      f.set(w / a.x, w / a.x, bs.z * (roof ? 1.08 : 1) / a.z);
+      if (roof) f.y = w * clamp(a.y / a.x, .35, .8) / a.y;
+      a = bake(o, f); x = 0;
+    }
+    y = (a.y + bs.y) / 2;
+    if (small && b.userData.type === 'Üçgen')   // baca: eğimli yüzeye oturur
+      y -= bs.y * Math.min(1, Math.abs(x) / (bs.x / 2));
   }
-  return best;
+  o.position.set(x, y, z).applyQuaternion(TILT).add(b.position);
+  carry(o, o.position.clone().sub(old));
 }
-/* Kalın çizgi (kapsül) biçiminde hücre doldurur */
-function capsule(grid,x1,y1,x2,y2,r){
-  const dx=x2-x1,dy=y2-y1,len=dx*dx+dy*dy||1;
-  const i0=Math.max(0,(Math.min(x1,x2)-r)/C|0), i1=Math.min(cols-1,(Math.max(x1,x2)+r)/C|0);
-  const j0=Math.max(0,(Math.min(y1,y2)-r)/C|0), j1=Math.min(rows-1,(Math.max(y1,y2)+r)/C|0);
-  for(let j=j0;j<=j1;j++) for(let i=i0;i<=i1;i++){
-    const px=i*C+C/2,py=j*C+C/2;
-    const k=Math.max(0,Math.min(1,((px-x1)*dx+(py-y1)*dy)/len));
-    if(Math.hypot(px-x1-k*dx,py-y1-k*dy)<=r) grid[j*cols+i]=1;
+// Üstteki cisimler alttakiyle birlikte taşınır
+function carry(o, move) {
+  objects.filter(c => c.userData.on === o).forEach(c => { c.position.add(move); carry(c, move); });
+}
+// Ekran noktasını verilen derinlikteki 3B noktaya çevirir
+function world(p, z) {
+  const k = camera.position.z / (camera.position.z - z);
+  return new THREE.Vector3((p.x - W / 2) / k, (H / 2 - p.y) / k, z);
+}
+
+/* ---------- Her karede etkileşim mantığı ---------- */
+let lost = 0;
+function update(now) {
+  const f = finger;
+  const holding = f.seen && f.pinch;
+  lost = holding ? 0 : lost + 1;
+  if (lost > 6) {
+    armed = true;
+    if (grab) { settle(grab.o); grab = null; }
   }
-}
-
-/* ---------- Kamera, nesne algılama, el takibi ---------- */
-let stream=null, hands=null, handBusy=false, handSeen=0, lastScan=0, lastHand=0, handOn=true, started=false, handSince=0, handLast=0;
-const off=document.createElement("canvas"), og=off.getContext("2d",{willReadFrequently:true});
-
-/* object-fit:cover + ayna dönüşümü */
-function cover(){
-  const s=Math.max(W/video.videoWidth,H/video.videoHeight);
-  const w=video.videoWidth*s,h=video.videoHeight*s;
-  return {w,h,x:(W-w)/2,y:(H-h)/2};
-}
-/* Arka plan farkı: öğrenilen boş sahneden farklı hücreler katı sayılır */
-function scan(){
-  if(off.width!==cols||off.height!==rows){off.width=cols;off.height=rows;}
-  const c=cover();
-  og.setTransform(-cols/W,0,0,rows/H,cols,0);
-  og.drawImage(video,c.x,c.y,c.w,c.h);
-  const d=og.getImageData(0,0,cols,rows).data;
-  if(learnAt){
-    if(performance.now()<learnAt){
-      $("msg").textContent="Kadrajı boşalt, arka plan öğreniliyor: "+Math.ceil((learnAt-performance.now())/1000);
-    }else{
-      background=d.slice(); objHeat.fill(0); learnAt=0;
-      $("msg").textContent="Hazır. Elini göster, koşu başlasın.";
+  // Cisim tutma: her iki modda da geçerli
+  if (holding && armed && !grab && !pull) {
+    armed = false;
+    const near = o => dist(f.grip, onScreen(o));
+    const o = objects.filter(o => near(o) < o.userData.r * o.scale.x * onScreen(o).k + 30)
+      .sort((a, b) => near(a) - near(b))[0];
+    if (o) {
+      current = null; o.userData.on = null;
+      const z = o.position.z;
+      grab = { o, z, depth: f.depth, spread: f.spread, scale: o.scale.x,
+               hand: f.q.clone().invert(), obj: o.quaternion.clone(),
+               off: o.position.clone().sub(world(f.grip, z)) };
+    }
+  }
+  if (grab) { if (holding) drag(f); return; }
+  if (mode === 'draw') {
+    const want = f.seen && ((f.draw && !f.pinch) || f.mouse || spaceDown);
+    if (lock && (!want || dist(f, lock) > 35)) lock = null;
+    if (want && !lock) {
+      offFrames = 0;
+      if (!current) { current = []; still = { x: f.x, y: f.y, t: now }; }
+      current.push({ x: f.x, y: f.y });
+      if (!still || dist(f, still) > 14) still = { x: f.x, y: f.y, t: now };
+      else if (now - still.t > 900) { lock = { x: f.x, y: f.y }; finishStroke(); }
+    } else if (current && ++offFrames > 6) finishStroke();
+    return;
+  }
+  if (mode === 'filled') {
+    if (!pull && holding) {
+      const o = outline();
+      o.forEach((a, i) => {                               // hangi kenardan tutuldu?
+        const b = o[(i + 1) % o.length];
+        if (pull || segDist(f.grip, a, b) > 40) return;
+        let nx = b.y - a.y, ny = a.x - b.x; const l = Math.hypot(nx, ny);
+        nx /= l; ny /= l;
+        if (nx * ((a.x + b.x) / 2 - square.x) + ny * ((a.y + b.y) / 2 - square.y) < 0) { nx = -nx; ny = -ny; }
+        pull = { x: f.grip.x, y: f.grip.y, nx, ny, p: 0 };
+        buildMesh();
+      });
+    } else if (pull) {
+      if (holding) pull.p = clamp(((f.grip.x - pull.x) * pull.nx + (f.grip.y - pull.y) * pull.ny) / 140, 0, 1);
+      if (pull.p >= 1) makeCube();
+      else if (lost > 6) cancelPull();
     }
     return;
   }
-  if(!background) return;
-  // Otomatik pozlama kaymasını dengele
-  let shift=0;
-  for(let i=0;i<d.length;i+=4) shift+=Math.max(-30,Math.min(30,d[i+1]-background[i+1]));
-  shift/=cols*rows;
-  let solid=0;
-  for(let i=0,k=0;i<d.length;i+=4,k++){
-    let diff=0;
-    for(let n=0;n<3;n++) diff+=Math.abs(d[i+n]-background[i+n]-shift);
-    objHeat[k]=objHeat[k]*.55+(diff>85?.45:0);   // yumuşatma: titremeyi azaltır
-    if(objHeat[k]>.55) solid++;
-  }
-  if(solid>cols*rows*.5) $("msg").textContent="Görüntü çok değişti. “Arka planı öğren”e bas.";
 }
-function setupHands(){
-  if(hands||!window.Hands) return;
-  hands=new Hands({locateFile:f=>"https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/"+f});
-  hands.setOptions({maxNumHands:1,modelComplexity:1,minDetectionConfidence:.5,minTrackingConfidence:.4});
-  hands.onResults(res=>{
-    hand.fill(0); handSeen=performance.now();
-    if(!stream) return;
-    const c=cover();
-    for(const lm of res.multiHandLandmarks||[]){
-      const P=i=>[c.x+(1-lm[i].x)*c.w, c.y+lm[i].y*c.h];
-      // beş parmağın eklem zincirleri
-      for(const f of [[0,1,2,3,4],[0,5,6,7,8],[9,10,11,12],[13,14,15,16],[0,17,18,19,20],[5,9,13,17]])
-        for(let i=1;i<f.length;i++) capsule(hand,...P(f[i-1]),...P(f[i]),9);
-      // avuç içini de doldur
-      for(const i of [5,9,13,17]) capsule(hand,...P(0),...P(i),12);
-      const now=performance.now();
-      if(now-handLast>600) handSince=now;
-      handLast=now;
+function drag(f) {
+  const o = grab.o, before = o.position.clone();
+  // El dönüşü → cisim dönüşü (tutuş anına göre, sıçramasız)
+  const dq = f.q.clone().multiply(grab.hand);
+  o.quaternion.slerp(dq.clone().multiply(grab.obj), .4);
+  // Orta, yüzük ve serçe parmak açıklığı → orantılı boyut
+  let d = f.spread - grab.spread;
+  d = Math.sign(d) * Math.max(0, Math.abs(d) - .12);
+  const sc = o.scale.x + (clamp(grab.scale * (1 + d), .3, 3) - o.scale.x) * .2;
+  o.scale.setScalar(sc);
+  const z = clamp(grab.z + (f.depth / grab.depth - 1) * 500, -900, 300);
+  // Tutulan nokta parmakların altında sabit kalır
+  const applied = o.quaternion.clone().multiply(grab.obj.clone().invert());
+  const off = grab.off.clone().applyQuaternion(applied).multiplyScalar(sc / grab.scale);
+  o.position.copy(world(f.grip, z)).add(off);
+  carry(o, o.position.clone().sub(before));
+}
+
+/* ---------- Çizim ---------- */
+function path(pts, close) {
+  ctx.beginPath();
+  pts.forEach((p, i) => i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y));
+  if (close) ctx.closePath();
+}
+function dot(p, r, color) {
+  ctx.beginPath(); ctx.arc(p.x, p.y, r, 0, 7); ctx.fillStyle = color; ctx.fill();
+}
+function ring(p, t) {                                        // bekleme göstergesi
+  ctx.beginPath(); ctx.arc(p.x, p.y, 22, -1.57, -1.57 + 6.28 * clamp(t, 0, 1)); ctx.stroke();
+}
+function render(now) {
+  ctx.clearRect(0, 0, W, H);
+  ctx.lineCap = ctx.lineJoin = 'round'; ctx.lineWidth = 6; ctx.strokeStyle = '#ffd166';
+  strokes.forEach(s => { path(s.pts); ctx.stroke(); });
+  if (current) { path(current); ctx.stroke(); }
+
+  if (mode === 'filled') {
+    if (!pull) { path(outline(), true); ctx.fillStyle = '#06d6a088'; ctx.fill(); }
+    path(outline(), true); ctx.stroke();
+  }
+  if (pull) {
+    const z = Math.max(.01, pull.p);
+    cube.scale.set(1, 1, z);
+    cube.position.z = -square.depth * z / 2;
+    cube.quaternion.identity().slerp(TILT, pull.p);
+  }
+  renderer.render(scene, camera);
+
+  if (finger.seen) {                // yalnızca işaret parmağı imleci
+    dot(finger, 12, grab || pull ? '#06d6a0' : current ? '#ef476f' : '#ffffffcc');
+    dot(finger, 4, '#14213d');
+    ctx.strokeStyle = '#fff'; ctx.lineWidth = 4;
+    if (finger.pinch && mode !== 'draw') dot(finger.grip, 9, '#ffd166');
+    if (current && still) ring(finger, (now - still.t) / 900);
+  }
+  const count = objects.length + ' cisim. ';
+  const text = grab ? ['Cisim tutuluyor', 'Başka bir cismin üstüne götür ve parmaklarını ayır; tam oturur.']
+    : mode === 'filled' ? [square.type + ' hazır', pull ? 'Dışarı çek: %' + Math.round(pull.p * 100) : 'Bir kenarından çimdikle tutup dışarı çek.']
+    : ['Çizim', count + 'Yeni şekil çiz ya da bir cismi çimdikle tut.'];
+  if ($('mode').textContent !== text[0]) $('mode').textContent = text[0];
+  if ($('hint').textContent !== text[1]) $('hint').textContent = text[1];
+}
+(function loop(now) { update(now); render(now); requestAnimationFrame(loop); })(performance.now());
+
+/* ---------- MediaPipe Hands + kamera ---------- */
+let hands, stream = null, starting = false;
+function onResults(res) {
+  if (!stream) return;
+  const lm = res.multiHandLandmarks && res.multiHandLandmarks[0];
+  if (!lm) { finger.seen = finger.draw = finger.pinch = false; return; }
+  const vw = video.videoWidth, vh = video.videoHeight, k = Math.max(W / vw, H / vh);
+  const px = i => ({ x: (1 - lm[i].x) * vw * k + (W - vw * k) / 2, y: lm[i].y * vh * k + (H - vh * k) / 2 });
+  // Dünya noktaları (metre): el dönse de oranlar bozulmaz. Eksenler aynaya göre çevrilir.
+  const w = (res.multiHandWorldLandmarks || res.multiHandLandmarks)[0]
+    .map(p => new THREE.Vector3(-p.x, -p.y, -p.z));
+  const palm = w[9].distanceTo(w[0]);
+  const tip = px(8), thumb = px(4);
+  const smooth = (o, t) => {
+    const a = finger.seen ? clamp(dist(t, o) / 60, .2, .85) : 1;
+    o.x += (t.x - o.x) * a; o.y += (t.y - o.y) * a;
+  };
+  smooth(finger.grip, { x: (tip.x + thumb.x) / 2, y: (tip.y + thumb.y) / 2 });
+  smooth(finger, tip);
+  // Derinlik: ekrandaki boy / gerçek boy (el döndüğünde değişmez)
+  const pairs = [[0, 5], [0, 17], [5, 17]];
+  const depth = mean(pairs.map(([a, b]) => dist(px(a), px(b)) / (Math.hypot(w[a].x - w[b].x, w[a].y - w[b].y) + .02)));
+  const spread = mean([12, 16, 20].map(i => w[i].distanceTo(w[0]) / palm));
+  finger.depth = finger.seen ? finger.depth + (depth - finger.depth) * .15 : depth;
+  finger.spread = finger.seen ? finger.spread + (spread - finger.spread) * .25 : spread;
+  // Avuç yönü
+  const up = w[9].clone().sub(w[0]).normalize(), side = w[5].clone().sub(w[17]);
+  side.addScaledVector(up, -side.dot(up)).normalize();
+  finger.q.setFromRotationMatrix(new THREE.Matrix4().makeBasis(side, up, side.clone().cross(up)));
+  const open = (t, p) => w[t].distanceTo(w[0]) > w[p].distanceTo(w[0]) * 1.15;
+  finger.draw = open(8, 6) && !open(12, 10) && !open(16, 14) && !open(20, 18);
+  finger.pinch = w[4].distanceTo(w[8]) / palm < (finger.pinch ? .55 : .35);
+  finger.mouse = false; finger.seen = true;
+}
+async function toggleCamera() {
+  if (starting) return;
+  if (stream) {
+    stream.getTracks().forEach(t => t.stop());
+    stream = video.srcObject = null; finger.seen = false;
+    $('bCam').textContent = 'Kamerayı başlat (V)';
+    return;
+  }
+  starting = true; $('bCam').textContent = 'Açılıyor…';
+  try {
+    if (!hands) {
+      hands = new Hands({ locateFile: f => 'https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/' + f });
+      hands.setOptions({ maxNumHands: 1, modelComplexity: 1, minDetectionConfidence: .6, minTrackingConfidence: .5 });
+      hands.onResults(onResults);
     }
-  });
+    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: 1280, height: 720 }, audio: false });
+    video.srcObject = stream; await video.play();
+    $('bCam').textContent = 'Kamerayı durdur (V)';
+    const mine = stream;
+    (async function track() {
+      if (stream !== mine) return;
+      try { await hands.send({ image: video }); }
+      catch (e) { console.error(e); alert('El takibi çalışmadı. İnternet bağlantını kontrol edip sayfayı yenile.'); return toggleCameraOff(); }
+      requestAnimationFrame(track);
+    })();
+  } catch (e) {
+    toggleCameraOff();
+    alert('Kamera açılamadı (' + e.message + '). Kamera iznini ver; sayfayı https veya localhost üzerinden aç.');
+  } finally { starting = false; }
 }
-async function toggleCamera(){
-  const btn=$("cam");
-  if(stream){
-    stream.getTracks().forEach(tr=>tr.stop()); stream=null; video.srcObject=null;
-    background=null; learnAt=0; objHeat.fill(0); hand.fill(0);
-    btn.textContent="Kamera Başlat"; return;
-  }
-  btn.disabled=true;
-  try{
-    stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:"user",width:{ideal:320},height:{ideal:240}},audio:false});
-    video.srcObject=stream; await video.play();
-    btn.textContent="Kamera Durdur";
-    learnAt=performance.now()+3000; started=false;
-    try{if(handOn)setupHands();}catch(e){console.warn("El takibi açılamadı",e);}
-  }catch(e){
-    $("msg").textContent="Kamera açılamadı. İzin ver ve sayfayı https ya da localhost üzerinden aç.";
-  }
-  btn.disabled=false;
-}
-function sendHands(){
-  if(!handOn||!hands||!stream||handBusy||video.readyState<2) return;
-  handBusy=true;
-  hands.send({image:video}).catch(e=>{console.warn(e);hands=null;hand.fill(0);}).finally(()=>handBusy=false);
+function toggleCameraOff() {
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = video.srcObject = null; finger.seen = false;
+  $('bCam').textContent = 'Kamerayı başlat (V)';
 }
 
-/* ---------- Güncelleme ---------- */
-const SPEED=42;
-let raw=new Uint8Array(0), nextReward=0;
-function buildMask(now){
-  stamps=stamps.filter(s=>s.until>now&&Math.max(s.x1,s.x2)>-8);
-  if(now-handSeen>500) hand.fill(0);
-  if(raw.length!==mask.length) raw=new Uint8Array(mask.length);
-  for(let k=0;k<raw.length;k++) raw[k]=hand[k]||objHeat[k]>.55?1:0;
-  for(const s of stamps) capsule(raw,s.x1,s.y1,s.x2,s.y2,s.r);
-  if(finger) capsule(raw,finger.x-14,finger.y,finger.x+14,finger.y,8);
-  // Her şeklin yalnızca üst sırası kalır; tek başına kalan gürültü hücreleri atılır
-  mask.fill(0);
-  for(let k=0;k<raw.length;k++){
-    const i=k%cols;
-    if(raw[k]&&!raw[k-cols]&&((i>0&&raw[k-1])||(i<cols-1&&raw[k+1]))) mask[k]=1;
-  }
+/* ---------- Fare / dokunmatik ile test ---------- */
+function point(e) {
+  if (e.shiftKey) finger.q.premultiply(new THREE.Quaternion().setFromEuler(
+    new THREE.Euler(e.movementY * .01, e.movementX * .01, 0)));
+  else { finger.x = finger.grip.x = e.clientX; finger.y = finger.grip.y = e.clientY; }
+  finger.seen = true;
 }
-const anySolid=from=>mask.some((v,k)=>v&&(k%cols)*C>=from);
-function update(dt){
-  t+=dt;
-  // Dünya sonsuza kadar sola akar
-  // El 1 saniye boyunca görülünce koşu başlar
-  const now=performance.now();
-  if(!started&&!learnAt&&now-handLast<600&&now-handSince>1000){started=true;$("msg").textContent="Koşu başladı!";}
-  const flow=started?SPEED*dt:0;
-  dist+=flow/12; if(started) p.anim+=dt*10;
-  for(const s of stamps){s.x1-=flow;s.x2-=flow;}
-  for(const r of rewards) r.x-=flow;
-  rewards=rewards.filter(r=>r.x>-10);
-  nextReward-=flow;
-  if(nextReward<=0){
-    rewards.push({x:W+10,y:groundY-14-Math.random()*150,type:Math.random()*3|0});
-    nextReward=45+Math.random()*50;
-  }
-  // Kameradaki eşyaya doğru ilerler; önü boşsa eski yerine süzülür
-  if(!started){}
-  else if(anySolid(p.x-6)) p.x=Math.min(W*.75,p.x+flow);
-  else if(p.x>W*.3&&!anySolid(p.x-20)) p.x-=25*dt;
-
-  // Önde yüksek bir yüzey varsa zıpla
-  if(started&&p.ground){
-    const a=surf(p.x+9,p.y-55,p.y-15);
-    if(a!==null){p.vy=-Math.sqrt(1300*(p.y-a+8));p.ground=false;}
-  }
-  const inHand=()=>[-4,0,4].some(dx=>[2,10].some(dy=>{
-    const x=p.x+dx,y=p.y-dy;
-    return x>=0&&x<W&&y>=0&&y<groundY&&hand[(y/C|0)*cols+(x/C|0)];
-  }));
-  for(let n=0;n<2&&inHand();n++){p.y-=3;p.vy=0;}
-  const was=p.ground; p.ground=false;
-  // Alçak basamak veya yükselen parmak: yukarı taşı
-  const step=p.vy>=0?surf(p.x,p.y-14,p.y-1):null;
-  if(step!==null){p.y=step;p.vy=0;p.ground=true;}
-  else{
-    p.vy=Math.min(p.vy+650*dt,300);
-    const ny=p.y+p.vy*dt;
-    const land=p.vy>=0?surf(p.x,p.y-1,ny):null;
-    if(land!==null){
-      if(!was&&p.vy>120) dust(p.x,land,"#e9d8a6",8);
-      p.y=land;p.vy=0;p.ground=true;
-    }else p.y=ny;
-  }
-  p.state=p.ground?(started?"run":"idle"):p.vy<0?"jump":"fall";
-  if(started&&p.ground&&Math.random()<dt*7) dust(p.x-5,p.y,"#c9b98f",1);
-
-  maxH=Math.max(maxH,(groundY-p.y)/12);
-  rewards=rewards.filter(r=>{
-    if(Math.abs(r.x-p.x)<11&&r.y>p.y-32&&r.y<p.y+5){
-      count++;score+=[10,30,20][r.type];
-      dust(r.x,r.y,["#ffd23f","#5ce1e6","#ff6bcb"][r.type],10);
-      return false;
-    }
-    return true;
-  });
-  for(const q of parts){q.x+=q.vx*dt-flow;q.y+=q.vy*dt;q.vy+=90*dt;q.life-=dt;}
-  parts=parts.filter(q=>q.life>0);
-}
-
-/* ---------- Piksel çizimler ---------- */
-const R=(c,x,y,w,h)=>{g.fillStyle=c;g.fillRect(x,y,w,h);};
-function drawHero(){
-  const air=p.state==="jump"||p.state==="fall", climb=p.state==="climb";
-  const f=Math.floor(p.anim)%4;
-  const bob=p.state==="run"?(f%2?-1:0):p.state==="idle"?Math.round(Math.sin(t*3)*.6):0;
-  g.save(); g.translate(Math.round(p.x),Math.round(p.y));
-  // Pelerin: hız ve düşüşe göre dalgalanır
-  for(let i=0;i<11;i++){
-    const wave=Math.round(Math.sin(t*11-i*.7)*i/5);
-    const lift=p.state==="fall"?-i:p.state==="jump"?i/2|0:0;
-    R("#7a1f2b",-5-i,-17+bob+wave+lift+(i/3|0),1,8-(i/3|0));
-    R("#d1495b",-5-i,-17+bob+wave+lift+(i/3|0),1,3);
-  }
-  // Bacaklar ve botlar
-  let legs=[[[-5,0],[3,0]],[[-2,0],[0,-2]],[[3,0],[-5,0]],[[0,-2],[-2,0]]][f];
-  if(air) legs=p.state==="jump"?[[-5,-3],[3,-1]]:[[-4,0],[4,-2]];
-  if(climb) legs=f%2?[[-3,-4],[2,0]]:[[-3,0],[2,-4]];
-  if(p.state==="idle") legs=[[-3,0],[1,0]];
-  legs.forEach(([x,y],i)=>{
-    R(i?"#3d5a80":"#293f5e",(x/2|0)-1,-7+y,3,4);
-    R("#1b1b1e",x-1,-4+y,4,4); R("#6f4518",x,-3+y,4,2); R("#1b1b1e",x-1,y-1,6,1);
-  });
-  g.translate(0,bob);
-  // Sırt çantası, gövde, kemer
-  R("#1b1b1e",-7,-17,5,9);R("#8a5a2b",-6,-16,4,7);R("#c68b4e",-6,-16,4,2);R("#e9d8a6",-6,-19,4,3);
-  R("#1b1b1e",-4,-17,10,11);R("#4f772d",-3,-16,8,9);R("#90a955",2,-16,2,7);R("#31572c",-3,-16,2,9);
-  R("#5a3418",-3,-9,8,2);R("#ffd23f",1,-9,2,2);R("#5a3418",-2,-15,1,6);
-  // Kol
-  const swing=climb?-8+(f%2)*3:air?-5:p.state==="run"?[2,0,-2,0][f]:0;
-  R("#1b1b1e",-1+(swing>0?swing:0),-15+(swing<-3?-5:0),4,7);
-  R("#90a955",0+(swing>0?swing:0),-14+(swing<-3?-5:0),2,4);
-  R("#f1c27d",0+swing/(climb?-2:1),climb||air?-21:-10,2,2);
-  // Baş, göz, saç, atkı
-  R("#1b1b1e",-4,-26,10,10);R("#f1c27d",-2,-24,7,7);R("#c98f5a",-2,-18,5,1);
-  R("#6f4518",-3,-24,3,6);R("#f1c27d",-1,-21,1,2);
-  R("#1b1b1e",3,-22,1,t%3<.12?1:2);R("#e07a5f",4,-20,1,1);R("#c98f5a",5,-21,1,2);
-  R("#f4a259",-3,-17,8,2);R("#f4a259",-5-(f%2),-16,2,3);
-  // Kâşif şapkası ve tüyü
-  R("#1b1b1e",-6,-26,15,3);R("#a47148",-5,-25,13,1);
-  R("#1b1b1e",-4,-31,10,6);R("#a47148",-3,-30,8,5);R("#d4a373",-1,-30,4,1);R("#5a3418",-3,-27,8,2);
-  R("#d1495b",-5,-32,2,4);R("#ff8fa3",-6,-34,2,3);
-  g.restore();
-}
-function drawReward(r,i){
-  const x=Math.round(r.x), y=Math.round(r.y+Math.sin(t*4+i)*2);
-  if(r.type===0){                                   // dönen sikke
-    const w=2+Math.round(Math.abs(Math.sin(t*3+i))*6);
-    R("#8a5a00",x-w/2-1,y-5,w+2,10);R("#ffd23f",x-w/2,y-4,w,8);R("#fff3b0",x-w/4,y-3,1,6);
-  }else{
-    const c=r.type===1?["#1a759f","#5ce1e6"]:["#9d4edd","#ff6bcb"];
-    for(let j=-6;j<=6;j++){
-      const w=r.type===1?7-Math.abs(j):Math.round(Math.sqrt(36-j*j));
-      R(c[0],x-w,y+j,w*2,1);R(c[1],x-w+2,y+j,Math.max(0,w*2-4),1);
-    }
-    R("#fff",x-2,y-3,2,2);
-  }
-  if((t*3+i)%2<1){R("#fff",x+7,y-7,1,3);R("#fff",x+6,y-6,3,1);}
-}
-function draw(){
-  g.clearRect(0,0,W,H);
-  if(!stream){                                      // kamerasız gece manzarası
-    R("#14213d",0,0,W,H);
-    for(let i=0;i<50;i++) R("#8d99ae",(i*97)%W,(i*53)%180,1,1);
-    for(let x=0;x<W;x+=4){
-      const h=45+22*Math.sin((x+dist*2)/47)+12*Math.sin((x+dist*2)/19);
-      R("#243b5e",x,groundY-(h|0),4,h|0);
-    }
-  }
-  for(let k=0;k<hand.length;k++) if(hand[k]) R("rgba(244,162,89,.55)",k%cols*C,(k/cols|0)*C,C,C);
-  // Üst yüzeyler
-  for(let k=0;k<mask.length;k++) if(mask[k]){
-    const x=k%cols*C, y=(k/cols|0)*C;
-    R("#b5e48c",x,y,C,3); R("#52b69a",x,y+3,C,2);
-  }
-  R("#5a3418",0,groundY,W,H-groundY);R("#76c893",0,groundY,W,3);
-  for(let x=-(dist*12%12);x<W;x+=12) R("#8a5a2b",x+3,groundY+8,4,2);
-  rewards.forEach(drawReward);
-  for(const q of parts) R(q.color,q.x|0,q.y|0,2,2);
-  drawHero();
-  // Retro HUD
-  g.font="bold 9px monospace";
-  R("rgba(0,0,0,.65)",4,4,W-8,28);
-  g.fillStyle="#ffd23f"; g.fillText(`SKOR ${score}   ÖDÜL ${count}`,10,15);
-  g.fillStyle="#fdf0d5"; g.fillText(`YOL ${dist|0}m  YÜK ${Math.max(0,(groundY-p.y)/12)|0}m  EN ${maxH|0}m`,10,27);
-}
-
-/* ---------- Dokunma / fare ---------- */
-let mode="draw", last=null, finger=null;
-function pos(e){
-  const r=canvas.getBoundingClientRect();
-  return {x:(e.clientX-r.left)*W/r.width,y:(e.clientY-r.top)*H/r.height};
-}
-function stamp(a,b){stamps.push({x1:a.x,y1:a.y,x2:b.x,y2:b.y,r:5,until:performance.now()+10000});}
-canvas.onpointerdown=e=>{
-  canvas.setPointerCapture(e.pointerId);
-  if(!stream) started=true;
-  const q=pos(e);
-  if(mode==="finger") finger=q; else {last=q;stamp(q,q);}
-};
-canvas.onpointermove=e=>{
-  const q=pos(e);
-  if(finger) finger=q;
-  else if(last){stamp(last,q);last=q;}
-};
-canvas.onpointerup=canvas.onpointercancel=()=>{last=finger=null;};
-
-/* ---------- Düğmeler ve döngü ---------- */
-$("cam").onclick=toggleCamera;
-$("learn").onclick=()=>{
-  if(stream){background=null;objHeat.fill(0);learnAt=performance.now()+3000;}
-  else $("msg").textContent="Önce kamerayı başlat.";
-};
-$("reset").onclick=reset;
-$("ht").onclick=()=>{
-  handOn=!handOn; hand.fill(0);
-  if(handOn&&stream) setupHands();
-  if(!handOn) started=true;
-  $("ht").textContent="El takibi: "+(handOn?"açık":"kapalı");
-  $("ht").classList.toggle("on",handOn);
-};
-$("addR").onclick=()=>spawn(1);
-$("addB").onclick=()=>{
-  const x=Math.min(W-30,p.x+50+Math.random()*60), y=groundY-10-Math.random()*60;
-  stamp({x:x-22,y},{x:x+22,y});
-};
-document.querySelectorAll("[data-mode]").forEach(b=>b.onclick=()=>{
-  mode=b.dataset.mode;
-  document.querySelectorAll("[data-mode]").forEach(o=>o.classList.toggle("on",o===b));
+cv.addEventListener('pointerdown', e => {
+  cv.setPointerCapture(e.pointerId);
+  finger.x = finger.grip.x = e.clientX; finger.y = finger.grip.y = e.clientY;
+  finger.seen = finger.mouse = finger.pinch = true; lock = null;
 });
+cv.addEventListener('pointermove', e => { if (finger.mouse) point(e); });
+const up = () => {
+  if (!finger.mouse) return;
+  finger.mouse = finger.pinch = finger.seen = false;
+  finishStroke(); cancelPull();
+  if (grab) { settle(grab.o); grab = null; }
+  armed = true;
+};
+cv.addEventListener('pointerup', up);
+cv.addEventListener('pointercancel', up);
+cv.addEventListener('wheel', e => { if (grab) grab.o.scale.setScalar(clamp(grab.o.scale.x - e.deltaY * .001, .5, 3)); });
 
-let prev=performance.now();
-function loop(now){
-  const dt=Math.min(.033,Math.max(0,(now-prev)/1000)); prev=now;
-  if(stream&&video.readyState>=2&&now-lastScan>100){lastScan=now;scan();}
-  if(stream&&now-lastHand>180){lastHand=now;sendHands();}
-  buildMask(now); update(dt); draw();
-  requestAnimationFrame(loop);
+/* ---------- Butonlar ve kısayollar ---------- */
+function straighten() {
+  if (current) return finishStroke();
+  if (mode !== 'draw') { cancelPull(); mode = 'draw'; square = null; }
+  const raw = strokes.find(s => s.raw);
+  if (raw) { strokes = strokes.filter(s => s !== raw); current = raw.pts; return finishStroke(); }
+  // Test: önce titrek bir kare çizgisi ekle, ikinci basışta düzleşsin
+  const r = Math.min(W, H) * .16, q = [[-1, -1], [1, -1], [1, 1], [-1, 1], [-1, -1]], pts = [];
+  for (let i = 0; i < 4; i++) for (let t = 0; t < 1; t += .04) pts.push({
+    x: W / 2 + r * (q[i][0] + (q[i + 1][0] - q[i][0]) * t) + Math.sin(t * 25) * 5,
+    y: H / 2 + r * (q[i][1] + (q[i + 1][1] - q[i][1]) * t) + Math.cos(t * 21) * 5 });
+  pts.push({ ...pts[0] });
+  strokes.push({ pts, raw: true });
 }
-new ResizeObserver(()=>{resize();if(p){p.x=Math.min(p.x,W);rewards=[];spawn(5);}else reset();}).observe($("stage"));
-requestAnimationFrame(()=>requestAnimationFrame(loop));
+function house() {
+  reset();
+  const u = unit(), x = W / 2, y = H * .62;
+  const add = (type, w, h, dx, dy) => {
+    const c = { x: x + dx * u, y: y + dy * u };
+    const pts = type === 'Üçgen'
+      ? [{ x: c.x, y: c.y - h * u / 2 }, { x: c.x + w * u / 2, y: c.y + h * u / 2 }, { x: c.x - w * u / 2, y: c.y + h * u / 2 }]
+      : rect(c, w * u, h * u, 0);
+    makeSquare(build(type, pts)); makeCube();
+    const o = objects[objects.length - 1];
+    o.position.z = 0; settle(o);
+  };
+  add('Kare', 5, 5, 0, 0);
+  add('Üçgen', 5, 3, 0, -4);
+  add('Dikdörtgen', 2, 3, 0, 1);
+  add('Kare', 2, 2, -1.5, -1);
+}
+const actions = { e: house, v: toggleCamera, s: straighten, k: () => makeSquare(), c: makeCube, r: reset };
+Object.entries({ bCam: 'v', bLine: 's', bSquare: 'k', bCube: 'c', bReset: 'r', bHouse: 'e' })
+  .forEach(([id, key]) => $(id).onclick = e => { e.target.blur(); actions[key](); });
+addEventListener('keydown', e => {
+  if (e.code === 'Space') { e.preventDefault(); spaceDown = true; }
+  else if (!e.repeat && !e.ctrlKey && !e.metaKey) actions[e.key.toLowerCase()]?.();
+});
+addEventListener('keyup', e => { if (e.code === 'Space') spaceDown = false; });
 </script>
 </body>
 </html>
