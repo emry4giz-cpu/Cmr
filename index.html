@@ -43,6 +43,10 @@
 let mirror = true, facing = 'user', pending = 0;
 const $ = id => document.getElementById(id);
 const video = $('video'), cv = $('draw'), ctx = cv.getContext('2d');
+if (!window.THREE) {
+  $('hint').textContent = '3B kütüphanesi yüklenemedi. İnternet bağlantını kontrol edip sayfayı yenile.';
+  throw new Error('three.js yüklenemedi');
+}
 const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 let W, H;
@@ -53,7 +57,7 @@ const scene = new THREE.Scene(), camera = new THREE.PerspectiveCamera(45, 1, 1, 
 scene.add(new THREE.AmbientLight(0xffffff, .55));
 const light = new THREE.DirectionalLight(0xffffff, .7);
 light.position.set(-1, 2, 3); scene.add(light);
-let cube = null, objects = [], armed = true;
+let cube = null, objects = [], armed = true, surfaces = [], sdrag = null;
 // Tüm cisimler aynı bakış açısında durur; böylece yüzeyler birbirine tam oturur
 const TILT = new THREE.Quaternion().setFromEuler(new THREE.Euler(.4, -.5, 0));
 const unit = () => Math.round(Math.min(W, H) * .07);
@@ -74,11 +78,16 @@ let mode, strokes, current, square, pull, box, grab, lock, hover, still, offFram
 const finger = { x: 0, y: 0, seen: false, draw: false, pinch: false, depth: 1, spread: 1, mouse: false, grip: { x: 0, y: 0 }, q: new THREE.Quaternion() };
 let spaceDown = false;
 
+function discard(o) {
+  scene.remove(o);
+  o.children.forEach(m => { m.geometry.dispose(); m.material.dispose(); });
+}
 function reset() {
   pending = 0;
   mode = 'draw'; strokes = []; current = square = pull = box = grab = lock = hover = still = null;
-  offFrames = 0;
-  objects.concat(cube || []).forEach(o => scene.remove(o));
+  offFrames = 0; sdrag = null;
+  if (cube && !objects.includes(cube)) discard(cube);
+  objects.forEach(discard);
   objects = []; cube = null;
 }
 reset();
@@ -274,11 +283,11 @@ const outline = () => square.pts.map(p => ({ x: square.x + p.x, y: square.y + p.
 
 /* ---------- 2B şekilden 3B cisim ---------- */
 function cancelPull() {
-  if (cube && !objects.includes(cube)) scene.remove(cube);
+  if (cube && !objects.includes(cube)) discard(cube);
   cube = pull = null;
 }
 function buildMesh() {
-  if (cube && !objects.includes(cube)) scene.remove(cube);
+  if (cube && !objects.includes(cube)) discard(cube);
   cube = new THREE.Group(); scene.add(cube);
   let geo;
   if (square.type === 'Daire') geo = new THREE.SphereGeometry(square.r, 24, 16);
@@ -341,7 +350,7 @@ function target(o, a) {
   return best;
 }
 /* ---------- Gerçek eşya yüzeyleri ---------- */
-let surfaces = [], sdrag = null, scan = null;
+let scan = null;
 // Kamera görüntüsünde cismin altındaki en belirgin yatay kenarı (masa, dolap üstü) arar
 function findEdge(x, bottom, width) {
   if (!stream || !video.videoWidth) return null;
@@ -366,7 +375,7 @@ function findEdge(x, bottom, width) {
   return best;
 }
 // Nesne tanıma modeli masa, yatak, koltuk gibi eşyaları bulup üstlerine yüzey koyar
-let found = [], detector = null;
+let found = [], detector = null, failures = 0;
 const loadScript = src => new Promise((ok, fail) => {
   const el = document.createElement('script');
   el.src = src; el.onload = ok; el.onerror = fail; document.head.append(el);
@@ -379,7 +388,9 @@ async function watchFurniture() {
       detector = await cocoSsd.load();
     }
     if (stream && video.videoWidth) {
+      const source = stream;
       const list = await detector.detect(video, 10, .35);
+      if (source !== stream) return setTimeout(watchFurniture, 2500);   // kamera değişti
       const k = Math.max(W / video.videoWidth, H / video.videoHeight);
       const ox = (W - video.videoWidth * k) / 2, oy = (H - video.videoHeight * k) / 2;
       const next = list.filter(d => ['dining table', 'bed', 'couch', 'bench', 'chair', 'refrigerator', 'oven', 'sink'].includes(d.class))
@@ -390,7 +401,11 @@ async function watchFurniture() {
         });
       if (next.length) found = next;          // el masayı kapatırsa son bilinen kalır
     }
-  } catch (e) { console.error('Eşya tanıma yüklenemedi', e); }
+    failures = 0;
+  } catch (e) {
+    console.error('Eşya tanıma çalışmadı', e);
+    if (++failures >= 3) return;                // sonsuza kadar yeniden deneme
+  }
   setTimeout(watchFurniture, 2500);
 }
 watchFurniture();
@@ -662,12 +677,17 @@ async function toggleCamera() {
   if (starting) return;
   if (stream) {
     stream.getTracks().forEach(t => t.stop());
-    stream = video.srcObject = null; finger.seen = false;
+    stream = video.srcObject = null; finger.seen = false; found = [];
     $('bCam').textContent = 'Kamerayı başlat (V)';
     return;
   }
-  starting = true; $('bCam').textContent = 'Açılıyor…';
+  starting = true; $('bFlip').disabled = true; $('bCam').textContent = 'Açılıyor…';
   try {
+    if (!window.Hands) {
+      $('bCam').textContent = 'Kamerayı başlat (V)';
+      alert('El takibi kütüphanesi yüklenemedi. İnternet bağlantını kontrol edip sayfayı yenile.');
+      return;
+    }
     if (!hands) {
       hands = new Hands({ locateFile: f => 'https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/' + f });
       hands.setOptions({ maxNumHands: 1, modelComplexity: 1, minDetectionConfidence: .5, minTrackingConfidence: .5 });
@@ -680,17 +700,20 @@ async function toggleCamera() {
     (async function track() {
       if (stream !== mine) return;
       try { await hands.send({ image: video }); }
-      catch (e) { console.error(e); alert('El takibi çalışmadı. İnternet bağlantını kontrol edip sayfayı yenile.'); return toggleCameraOff(); }
+      catch (e) {
+        if (stream !== mine) return;            // kamera bu sırada kapatıldı
+        console.error(e); alert('El takibi çalışmadı. İnternet bağlantını kontrol edip sayfayı yenile.'); return toggleCameraOff();
+      }
       requestAnimationFrame(track);
     })();
   } catch (e) {
     toggleCameraOff();
     alert('Kamera açılamadı (' + e.message + '). Kamera iznini ver; sayfayı https veya localhost üzerinden aç.');
-  } finally { starting = false; }
+  } finally { starting = false; $('bFlip').disabled = false; }
 }
 function toggleCameraOff() {
   if (stream) stream.getTracks().forEach(t => t.stop());
-  stream = video.srcObject = null; finger.seen = false;
+  stream = video.srcObject = null; finger.seen = false; found = [];
   $('bCam').textContent = 'Kamerayı başlat (V)';
 }
 
@@ -702,13 +725,15 @@ function point(e) {
   finger.seen = true;
 }
 cv.addEventListener('pointerdown', e => {
+  if (!e.isPrimary || e.button !== 0) return;   // ikinci parmak ve sağ tık karışmasın
   cv.setPointerCapture(e.pointerId);
   finger.x = finger.grip.x = e.clientX; finger.y = finger.grip.y = e.clientY;
   finger.seen = finger.mouse = finger.pinch = true; lock = null;
 });
-cv.addEventListener('pointermove', e => { if (finger.mouse) point(e); });
-const up = () => {
-  if (!finger.mouse) return;
+cv.addEventListener('pointermove', e => { if (finger.mouse && e.isPrimary) point(e); });
+const up = e => {
+  if (!finger.mouse || !e.isPrimary) return;
+  sdrag = null;
   finger.mouse = finger.pinch = finger.seen = false;
   finishStroke(); cancelPull();
   if (grab) { settle(grab.o, true); grab = null; }
@@ -762,7 +787,9 @@ function duplicate() {
   g.userData = { ...src.userData, on: null, face: false };
   scene.add(g); objects.push(g);
 }
-$('bFlip').onclick = () => {
+$('bFlip').onclick = e => {
+  e.target.blur();
+  if (starting) return;
   facing = facing === 'user' ? 'environment' : 'user';
   mirror = facing === 'user'; surfaces = []; sdrag = null; video.style.transform = mirror ? 'scaleX(-1)' : 'none';
   if (stream) { toggleCameraOff(); toggleCamera(); }
@@ -771,15 +798,19 @@ function addSurface() {
   const y = H * .65 - (surfaces.length % 3) * 90;
   surfaces.push({ x1: W * .25, x2: W * .6, y });
 }
-$('bSurface').onclick = addSurface;
-$('bNoSurface').onclick = () => { surfaces = []; sdrag = null; };
+$('bSurface').onclick = e => { e.target.blur(); addSurface(); };
+$('bNoSurface').onclick = e => { e.target.blur(); surfaces = []; sdrag = null; };
 const actions = { y: addSurface, d: duplicate, e: house, v: toggleCamera, s: straighten, k: () => makeSquare(), c: makeCube, r: reset };
 Object.entries({ bCam: 'v', bLine: 's', bSquare: 'k', bCube: 'c', bReset: 'r', bCopy: 'd', bHouse: 'e' })
   .forEach(([id, key]) => $(id).onclick = e => { e.target.blur(); actions[key](); });
 addEventListener('keydown', e => {
-  if (e.code === 'Space') { e.preventDefault(); spaceDown = true; }
-  else if (!e.repeat && !e.ctrlKey && !e.metaKey) actions[e.key.toLowerCase()]?.();
+  if (e.code === 'Space') {
+    if (e.target.tagName === 'BUTTON') return;  // odaktaki düğme Boşluk ile çalışsın
+    e.preventDefault(); spaceDown = true;
+  }
+  else if (!e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey) actions[e.key.toLowerCase()]?.();
 });
+addEventListener('blur', () => { spaceDown = false; });
 addEventListener('keyup', e => { if (e.code === 'Space') spaceDown = false; });
 </script>
 </body>
