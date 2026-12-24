@@ -31,7 +31,8 @@
   <button id="bHouse">Örnek ev (E)</button>
   <button id="bCopy">Cismi çoğalt (D)</button>
   <button id="bFlip">Ön / arka kamera</button>
-  <button id="bSurface">Yüzey işaretle (Y)</button>
+  <button id="bSurface">Yüzey ekle (Y)</button>
+  <button id="bNoSurface">Yüzeyleri sil</button>
   <button id="bReset">Sıfırla (R)</button>
 </div>
 
@@ -65,8 +66,6 @@ const templates = Object.entries({
   gozluk: ring(-1, .8).concat(ring(1, .8), line([[-.2, 0], [.2, 0]])),
   sapka: line([[-1.5, .7], [1.5, .7]]).concat(line([[-.9, .7], [-.9, -.8], [.9, -.8], [.9, .7]])),
   tac: line([[-1, .6], [-1, -.6], [-.5, 0], [0, -.7], [.5, 0], [1, -.6], [1, .6], [-1, .6]]),
-  biyik: line([[0, -.1], [.4, -.35], [.8, -.1], [1.2, -.35], [1, .2], [.5, .35], [0, .1], [-.5, .35], [-1, .2], [-1.2, -.35], [-.8, -.1], [-.4, -.35], [0, -.1]]),
-  papyon: line([[-1, -.6], [1, .6], [1, -.6], [-1, .6], [-1, -.6]]),
   kalp: loop(heartPoint),
   diger1: ring(0, 1), diger2: line([[0, 0], [1, 0], [1, 1], [0, 1], [0, 0]]),
   diger3: line([[0, 0], [1, 1.7], [-1, 1.7], [0, 0]]),
@@ -81,7 +80,7 @@ function classify(points) {
 
 /* ---------- Eşyalar ---------- */
 let items = [], held = null, faces = [], faceMesh = null, tick = 0;
-const names = { gozluk: 'Gözlük', sapka: 'Şapka', tac: 'Taç', biyik: 'Bıyık', papyon: 'Papyon' };
+const names = { gozluk: 'Gözlük', sapka: 'Şapka', tac: 'Taç' };
 function addItem(type, x = W / 2, y = H / 2, w = Math.min(W, H) * .3) { items.push({ type, x, y, w, ang: 0, face: null }); }
 function clearItems() { items = []; held = null; }
 function recognise() {
@@ -90,11 +89,22 @@ function recognise() {
   const best = classify(pts), xs = pts.map(p => p.x), ys = pts.map(p => p.y);
   const x = (Math.min(...xs) + Math.max(...xs)) / 2, y = (Math.min(...ys) + Math.max(...ys)) / 2;
   const w = Math.max(...xs) - Math.min(...xs);
-  if (best.d < .085 && names[best.name]) { addItem(best.name, x, y, Math.max(w, 120)); strokes = []; }
+  if (best.d < .06 && names[best.name]) { addItem(best.name, x, y, Math.max(w, 120)); strokes = []; }
   else if (best.d < .1 && best.name === 'kalp') {
     const k = Math.max(w, 110) / 32;
     makeSquare(build('Kalp', loop(a => ({ x: x + heartPoint(a).x * k, y: y + heartPoint(a).y * k }))));
-  } else detectSquare();
+  } else {
+    detectSquare();
+    if (!strokes.length || best.d > .09) return;
+    const h = Math.max(...ys) - Math.min(...ys), r = (w + h) / 4;
+    const star = Array.from({ length: 10 }, (_, i) => {
+      const q = i % 2 ? .45 : 1; return { x: x + r * q * Math.sin(i * .6283), y: y - r * q * Math.cos(i * .6283) }; });
+    const shape = { diger1: () => build('Daire', circlePts(x, y, r)),
+      diger2: () => build('Kare', rect({ x, y }, w, h, 0)),
+      diger3: () => build('Üçgen', [{ x, y: y - h / 2 }, { x: x + w / 2, y: y + h / 2 }, { x: x - w / 2, y: y + h / 2 }]),
+      diger4: () => build('Yıldız', star) }[best.name];
+    if (shape && r > 30) makeSquare(shape());
+  }
 }
 // Birim tasarımlar: genişlik yaklaşık 100
 function paint(type) {
@@ -118,11 +128,6 @@ function paint(type) {
     const d = 'M-48 24L-52-22L-26-2L0-32L26-2L52-22L48 24Z';
     fill(shade('#ffe680', '#c98a00'), d); stroke('#8a5a00', 2, d);
     [[-28, '#1565c0'], [0, '#c62828'], [28, '#2e7d32']].forEach(([x, c]) => fill(c, `M${x} 6l7 8-7 8-7-8z`));
-  } else if (type === 'biyik') {
-    fill(shade('#5a3a22', '#1e1008'), 'M0-6C14-18 28-6 36-2C44 2 50-4 50-12C58 8 36 20 20 14Q8 10 0 3Q-8 10-20 14C-36 20-58 8-50-12C-50-4-44 2-36-2C-28-6-14-18 0-6Z');
-  } else {
-    fill(shade('#ff5a67', '#8e0f1c'), 'M-8-6L-48-24Q-55 0-48 24L-8 6ZM8-6L48-24Q55 0 48 24L8 6Z');
-    fill('#a5121f', 'M-11-10h22v20h-22z');
   }
 }
 // Eşyanın yüzdeki yeri
@@ -132,8 +137,7 @@ function fit(type, f) {
   if (type === 'gozluk') return { ...f.eyes, w: f.width * 1.02 };
   if (type === 'sapka') return { ...at(f.top, d * .35), w: f.width * 1.15 };
   if (type === 'tac') return { ...at(f.top, d * .25), w: f.width };
-  if (type === 'biyik') return { ...f.lip, w: d * 1.05 };
-  return { ...at(f.chin, -d * .5), w: d * 1.3 };
+  return f.eyes;
 }
 function itemsUpdate() {
   const holding = finger.seen && finger.pinch;
@@ -353,7 +357,7 @@ function fitSpecial(list, h) {
   return null;
 }
 function fitShape(list) {
-  const all = list.flatMap(st => st.orig || st.pts), tol = Math.max(50, extent(all) * .15);
+  const all = list.flatMap(st => st.orig || st.pts), tol = Math.max(60, extent(all) * .3);
   const ends = list.flatMap(st => [st.pts[0], st.pts[st.pts.length - 1]]);
   if (!ends.every((e, i) => ends.some((f, j) => i !== j && dist(e, f) < tol))) return null;
   const h = hull(all), A = area(h);
@@ -465,7 +469,7 @@ function target(o, a) {
   return best;
 }
 /* ---------- Gerçek eşya yüzeyleri ---------- */
-let surfaces = [], marking = null, scan = null;
+let surfaces = [], sdrag = null, scan = null;
 // Kamera görüntüsünde cismin altındaki en belirgin yatay kenarı (masa, dolap üstü) arar
 function findEdge(x, bottom, width) {
   if (!stream || mirror || !video.videoWidth) return null;
@@ -490,8 +494,10 @@ function findEdge(x, bottom, width) {
 }
 // Önce elle işaretlenen yüzey, sonra otomatik kenar, yoksa zemin
 function floorFor(x, bottom, width) {
-  const marked = surfaces.filter(f => x >= f.x1 - 20 && x <= f.x2 + 20 && f.y >= bottom - 60)
-    .sort((a, b) => a.y - b.y)[0];
+  const inside = surfaces.filter(f => x >= f.x1 - width / 2 && x <= f.x2 + width / 2);
+  const marked = inside.filter(f => Math.abs(f.y - bottom) < 160)
+    .sort((a, b) => Math.abs(a.y - bottom) - Math.abs(b.y - bottom))[0]
+    || inside.filter(f => f.y > bottom).sort((a, b) => a.y - b.y)[0];
   return marked ? marked.y : findEdge(x, bottom, width) ?? Math.max(H * .85, bottom);
 }
 // Bırakınca: 90°'ye dikleşir; alttaki cisme göre oranlanıp çatı, kat ya da kapı/pencere olur
@@ -564,12 +570,28 @@ function update(now) {
     armed = true;
     if (grab) { settle(grab.o, true); grab = null; }
   }
+  if (sdrag) {
+    if (holding) {
+      const { f: l, end } = sdrag, dx = f.grip.x - sdrag.x;
+      if (end !== 2) l.x1 = Math.min(l.x1 + dx, l.x2 - 40);
+      if (end !== 1) l.x2 = Math.max(l.x2 + dx, l.x1 + 40);
+      l.y += f.grip.y - sdrag.y; sdrag.x = f.grip.x; sdrag.y = f.grip.y;
+    } else if (lost > 6) sdrag = null;
+    return;
+  }
   // Cisim tutma: her iki modda da geçerli
   if (holding && armed && !grab && !pull) {
     armed = false;
     const near = o => dist(f.grip, onScreen(o));
-    const o = objects.filter(o => near(o) < o.userData.r * o.scale.x * onScreen(o).k + 30)
+    const o = objects.filter(o => near(o) < o.userData.r * o.scale.x * onScreen(o).k + 60)
       .sort((a, b) => near(a) - near(b))[0];
+    if (!o) {
+      const l = surfaces.find(l => segDist(f.grip, { x: l.x1, y: l.y }, { x: l.x2, y: l.y }) < 45);
+      if (l) {
+        const end = Math.abs(f.grip.x - l.x1) < 45 ? 1 : Math.abs(f.grip.x - l.x2) < 45 ? 2 : 0;
+        sdrag = { f: l, end, x: f.grip.x, y: f.grip.y }; current = null; return;
+      }
+    }
     if (o) {
       current = null; o.userData.on = null;
       objects.push(...objects.splice(objects.indexOf(o), 1));
@@ -587,8 +609,8 @@ function update(now) {
       offFrames = 0;
       if (!current) { current = []; still = { x: f.x, y: f.y, t: now }; }
       current.push({ x: f.x, y: f.y });
-      if (!still || dist(f, still) > 14) still = { x: f.x, y: f.y, t: now };
-      else if (now - still.t > 900) { lock = { x: f.x, y: f.y }; finishStroke(); }
+      if (!still || dist(f, still) > 18) still = { x: f.x, y: f.y, t: now };
+      else if (now - still.t > 1400) { lock = { x: f.x, y: f.y }; finishStroke(); }
     } else if (current && ++offFrames > 10) finishStroke();
     return;
   }
@@ -656,7 +678,7 @@ function render(now) {
   if (mirror) { path([{ x: 0, y: H * .85 }, { x: W, y: H * .85 }]); ctx.stroke(); }
   ctx.strokeStyle = '#06d6a0'; ctx.lineWidth = 3;
   surfaces.forEach(f => { path([{ x: f.x1, y: f.y }, { x: f.x2, y: f.y }]); ctx.stroke(); });
-  if (marking) marking.forEach(p => dot(p, 8, '#06d6a0'));
+  surfaces.forEach(f => { dot({ x: f.x1, y: f.y }, 14, '#06d6a0'); dot({ x: f.x2, y: f.y }, 14, '#06d6a0'); });
   ctx.restore();
   objects.forEach(o => o.children[1].material.color.set(0xffffff));
   const base = grab && target(grab.o, sizeOf(grab.o));
@@ -681,7 +703,7 @@ function render(now) {
     dot(finger, 4, '#14213d');
     ctx.strokeStyle = '#fff'; ctx.lineWidth = 4;
     if (finger.pinch && mode !== 'draw') dot(finger.grip, 9, '#ffd166');
-    if (current && still) ring(finger, (now - still.t) / 900);
+    if (current && still) ring(finger, (now - still.t) / 1400);
   }
   const count = objects.length + ' cisim. ';
   const text = grab ? ['Cisim tutuluyor', 'Başka bir cismin üstüne götür ve parmaklarını ayır; tam oturur.']
@@ -695,7 +717,7 @@ function render(now) {
 /* ---------- MediaPipe Hands + kamera ---------- */
 let hands, stream = null, starting = false;
 function onResults(res) {
-  if (!stream) return;
+  if (!stream || finger.mouse) return;
   const lm = res.multiHandLandmarks && res.multiHandLandmarks[0];
   if (!lm) { finger.seen = finger.draw = finger.pinch = false; return; }
   const vw = video.videoWidth, vh = video.videoHeight, k = Math.max(W / vw, H / vh);
@@ -729,9 +751,9 @@ function onResults(res) {
   finger.q.setFromRotationMatrix(new THREE.Matrix4().makeBasis(side, up, side.clone().cross(up)));
   // Parmak düzlüğü eklem açısından ölçülür: el hangi yöne dönük olursa olsun çalışır
   const straight = (a, b, c) => w[b].clone().sub(w[a]).normalize().dot(w[c].clone().sub(w[b]).normalize());
-  const bent = [[9, 10, 12], [13, 14, 16], [17, 18, 20]].filter(f => straight(...f) < .6).length;
-  finger.draw = straight(5, 6, 8) > (finger.draw ? .55 : .8) && bent >= 2;
-  finger.pinch = w[4].distanceTo(w[8]) / palm < (finger.pinch ? .55 : .35);
+  // Çizim: işaret parmağı düz, orta parmak bükülü. Başladıktan sonra daha toleranslı
+  finger.draw = straight(5, 6, 8) > (finger.draw ? .35 : .7) && straight(9, 10, 12) < (finger.draw ? .8 : .6);
+  finger.pinch = w[4].distanceTo(w[8]) / palm < (finger.pinch ? .65 : .45);
   finger.mouse = false; finger.seen = true;
 }
 async function toggleCamera() {
@@ -840,24 +862,16 @@ function duplicate() {
 }
 $('bFlip').onclick = () => {
   facing = facing === 'user' ? 'environment' : 'user';
-  mirror = facing === 'user'; surfaces = []; marking = null; video.style.transform = mirror ? 'scaleX(-1)' : 'none';
+  mirror = facing === 'user'; surfaces = []; sdrag = null; video.style.transform = mirror ? 'scaleX(-1)' : 'none';
   if (stream) { toggleCameraOff(); toggleCamera(); }
 };
-function markSurface() {
-  marking = [];
-  $('bSurface').textContent = 'Yüzeyin iki ucuna dokun';
+function addSurface() {
+  const y = H * .65 - (surfaces.length % 3) * 90;
+  surfaces.push({ x1: W * .25, x2: W * .6, y });
 }
-$('bSurface').onclick = markSurface;
-addEventListener('pointerdown', e => {
-  if (!marking || e.target !== cv) return;
-  e.stopPropagation();
-  marking.push({ x: e.clientX, y: e.clientY });
-  if (marking.length < 2) return;
-  const [p, q] = marking;
-  surfaces.push({ x1: Math.min(p.x, q.x), x2: Math.max(p.x, q.x), y: (p.y + q.y) / 2 });
-  marking = null; $('bSurface').textContent = 'Yüzey işaretle (Y)';
-}, true);
-const actions = { y: markSurface, d: duplicate, e: house, v: toggleCamera, s: straighten, k: () => makeSquare(), c: makeCube, r: reset };
+$('bSurface').onclick = addSurface;
+$('bNoSurface').onclick = () => { surfaces = []; sdrag = null; };
+const actions = { y: addSurface, d: duplicate, e: house, v: toggleCamera, s: straighten, k: () => makeSquare(), c: makeCube, r: reset };
 Object.entries({ bCam: 'v', bLine: 's', bSquare: 'k', bCube: 'c', bReset: 'r', bCopy: 'd', bHouse: 'e' })
   .forEach(([id, key]) => $(id).onclick = e => { e.target.blur(); actions[key](); });
 addEventListener('keydown', e => {
