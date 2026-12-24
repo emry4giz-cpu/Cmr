@@ -31,6 +31,7 @@
   <button id="bHouse">Örnek ev (E)</button>
   <button id="bCopy">Cismi çoğalt (D)</button>
   <button id="bFlip">Ön / arka kamera</button>
+  <button id="bSurface">Yüzey işaretle (Y)</button>
   <button id="bReset">Sıfırla (R)</button>
 </div>
 
@@ -463,6 +464,36 @@ function target(o, a) {
   });
   return best;
 }
+/* ---------- Gerçek eşya yüzeyleri ---------- */
+let surfaces = [], marking = null, scan = null;
+// Kamera görüntüsünde cismin altındaki en belirgin yatay kenarı (masa, dolap üstü) arar
+function findEdge(x, bottom, width) {
+  if (!stream || mirror || !video.videoWidth) return null;
+  scan = scan || document.createElement('canvas');
+  const n = 240 / W; scan.width = 240; scan.height = Math.round(H * n);
+  const g = scan.getContext('2d', { willReadFrequently: true });
+  const k = Math.max(W / video.videoWidth, H / video.videoHeight);
+  const vw = video.videoWidth * k, vh = video.videoHeight * k;
+  g.drawImage(video, (W - vw) / 2 * n, (H - vh) / 2 * n, vw * n, vh * n);
+  const px = g.getImageData(0, 0, scan.width, scan.height).data;
+  const lum = (i, j) => { const p = (j * scan.width + i) * 4; return px[p] * .3 + px[p + 1] * .6 + px[p + 2] * .1; };
+  const i0 = Math.max(0, Math.round((x - width / 2) * n)), i1 = Math.min(239, Math.round((x + width / 2) * n));
+  const j0 = Math.max(1, Math.round((bottom - 50) * n)), j1 = Math.min(scan.height - 2, Math.round((bottom + 220) * n));
+  let best = null, score = .55;                  // genişliğin en az %55'i kenar olmalı
+  for (let j = j0; j <= j1; j++) {
+    let hit = 0;
+    for (let i = i0; i <= i1; i++) if (Math.abs(lum(i, j + 1) - lum(i, j - 1)) > 22) hit++;
+    const v = hit / (i1 - i0 + 1);
+    if (v > score) { score = v; best = j / n; }
+  }
+  return best;
+}
+// Önce elle işaretlenen yüzey, sonra otomatik kenar, yoksa zemin
+function floorFor(x, bottom, width) {
+  const marked = surfaces.filter(f => x >= f.x1 - 20 && x <= f.x2 + 20 && f.y >= bottom - 60)
+    .sort((a, b) => a.y - b.y)[0];
+  return marked ? marked.y : findEdge(x, bottom, width) ?? Math.max(H * .85, bottom);
+}
 // Bırakınca: 90°'ye dikleşir; alttaki cisme göre oranlanıp çatı, kat ya da kapı/pencere olur
 function settle(o, drop) {
   const e = new THREE.Euler().setFromQuaternion(TILT.clone().invert().multiply(o.quaternion));
@@ -476,12 +507,15 @@ function settle(o, drop) {
   if (!best) {
     if (!drop) return;
     const old = o.position.clone();             // zemine indir, yakındakine bitiştir
+    const floor = floorFor(W / 2 + o.position.x, H / 2 - o.position.y + a.y / 2, a.x);
+    const level = H / 2 - floor + a.y / 2;
     const near = objects.find(b => b !== o && !b.userData.on &&
+      Math.abs(level - (a.y - sizeOf(b).y) / 2 - b.position.y) < 40 &&
       Math.abs(o.position.x - b.position.x) < (a.x + sizeOf(b).x) / 2 + 40);
     if (near) {
       const bs = sizeOf(near), side = o.position.x < near.position.x ? -1 : 1;
       o.position.set(side * (a.x + bs.x) / 2, (a.y - bs.y) / 2, 0).applyQuaternion(TILT).add(near.position);
-    } else o.position.set(o.position.x, H / 2 - H * .85 + a.y / 2, 0);
+    } else o.position.set(o.position.x, level, 0);
     carry(o, o.position.clone().sub(old));
     return;
   }
@@ -619,7 +653,11 @@ function render(now) {
   ctx.globalAlpha = 1;
   strokes = strokes.filter(s => now - s.born < 5000);
   ctx.save(); ctx.lineWidth = 2; ctx.strokeStyle = '#ffffff55';   // zemin
-  path([{ x: 0, y: H * .85 }, { x: W, y: H * .85 }]); ctx.stroke(); ctx.restore();
+  if (mirror) { path([{ x: 0, y: H * .85 }, { x: W, y: H * .85 }]); ctx.stroke(); }
+  ctx.strokeStyle = '#06d6a0'; ctx.lineWidth = 3;
+  surfaces.forEach(f => { path([{ x: f.x1, y: f.y }, { x: f.x2, y: f.y }]); ctx.stroke(); });
+  if (marking) marking.forEach(p => dot(p, 8, '#06d6a0'));
+  ctx.restore();
   objects.forEach(o => o.children[1].material.color.set(0xffffff));
   const base = grab && target(grab.o, sizeOf(grab.o));
   if (base) base.b.children[1].material.color.set(0xffee00);      // konacağı yer
@@ -802,10 +840,24 @@ function duplicate() {
 }
 $('bFlip').onclick = () => {
   facing = facing === 'user' ? 'environment' : 'user';
-  mirror = facing === 'user'; video.style.transform = mirror ? 'scaleX(-1)' : 'none';
+  mirror = facing === 'user'; surfaces = []; marking = null; video.style.transform = mirror ? 'scaleX(-1)' : 'none';
   if (stream) { toggleCameraOff(); toggleCamera(); }
 };
-const actions = { d: duplicate, e: house, v: toggleCamera, s: straighten, k: () => makeSquare(), c: makeCube, r: reset };
+function markSurface() {
+  marking = [];
+  $('bSurface').textContent = 'Yüzeyin iki ucuna dokun';
+}
+$('bSurface').onclick = markSurface;
+addEventListener('pointerdown', e => {
+  if (!marking || e.target !== cv) return;
+  e.stopPropagation();
+  marking.push({ x: e.clientX, y: e.clientY });
+  if (marking.length < 2) return;
+  const [p, q] = marking;
+  surfaces.push({ x1: Math.min(p.x, q.x), x2: Math.max(p.x, q.x), y: (p.y + q.y) / 2 });
+  marking = null; $('bSurface').textContent = 'Yüzey işaretle (Y)';
+}, true);
+const actions = { y: markSurface, d: duplicate, e: house, v: toggleCamera, s: straighten, k: () => makeSquare(), c: makeCube, r: reset };
 Object.entries({ bCam: 'v', bLine: 's', bSquare: 'k', bCube: 'c', bReset: 'r', bCopy: 'd', bHouse: 'e' })
   .forEach(([id, key]) => $(id).onclick = e => { e.target.blur(); actions[key](); });
 addEventListener('keydown', e => {
