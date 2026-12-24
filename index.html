@@ -13,7 +13,7 @@
   #status, #panel { position: fixed; z-index: 2; background: #14213dd9; border-radius: 12px; }
   #status { top: 12px; left: 12px; padding: 10px 16px; max-width: min(460px, 70vw); }
   #mode { font-size: 20px; font-weight: 700; color: #ffd166; }
-  #panel { right: 12px; bottom: 12px; padding: 10px; display: grid; gap: 6px; width: 190px; }
+  #panel { right: 12px; bottom: 12px; padding: 10px; display: grid; gap: 6px; width: 190px; max-height: 75vh; overflow-y: auto; }
   button { padding: 9px; border: 0; border-radius: 8px; background: #fff; color: #14213d; font-weight: 600; cursor: pointer; }
   button:focus-visible { outline: 3px solid #ffd166; }
 </style>
@@ -30,13 +30,169 @@
   <button id="bCube">Kübe çevir (C)</button>
   <button id="bHouse">Örnek ev (E)</button>
   <button id="bCopy">Cismi çoğalt (D)</button>
+  <button id="bFlip">Ön / arka kamera</button>
   <button id="bReset">Sıfırla (R)</button>
 </div>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.js" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh@0.4.1633559619/face_mesh.js" crossorigin="anonymous"></script>
 <script>
 'use strict';
+const { clearItems, itemsUpdate, itemsDraw, recognise, faceStep } = (() => {
+/* Eşya tanıma, gerçekçi tasarımlar ve yüze takma */
+const line = v => v.slice(1).flatMap((b, i) => Array.from({ length: 16 }, (_, j) =>
+  ({ x: v[i][0] + (b[0] - v[i][0]) * j / 16, y: v[i][1] + (b[1] - v[i][1]) * j / 16 })));
+const loop = f => Array.from({ length: 80 }, (_, i) => f(i / 80 * 6.2832));
+const ring = (x, r) => loop(a => ({ x: x + r * Math.cos(a), y: r * Math.sin(a) }));
+const heartPoint = a => ({ x: 16 * Math.sin(a) ** 3,
+  y: -(13 * Math.cos(a) - 5 * Math.cos(2 * a) - 2 * Math.cos(3 * a) - Math.cos(4 * a)) });
+// Nokta bulutu: eşit aralıklı seyrelt, ortala, boyutu 1 yap
+function cloud(p) {
+  const xs = p.map(v => v.x), ys = p.map(v => v.y);
+  const x = (Math.max(...xs) + Math.min(...xs)) / 2, y = (Math.max(...ys) + Math.min(...ys)) / 2;
+  const n = Math.max(Math.max(...xs) - x, Math.max(...ys) - y) * 2 || 1;
+  const out = [];
+  p.forEach(v => {
+    const q = { x: (v.x - x) / n, y: (v.y - y) / n };
+    if (out.every(o => Math.hypot(o.x - q.x, o.y - q.y) > .03)) out.push(q);
+  });
+  return out;
+}
+const near = (a, b) => a.reduce((s, p) => s + Math.min(...b.map(q => Math.hypot(p.x - q.x, p.y - q.y))), 0) / a.length;
+const templates = Object.entries({
+  gozluk: ring(-1, .8).concat(ring(1, .8), line([[-.2, 0], [.2, 0]])),
+  sapka: line([[-1.5, .7], [1.5, .7]]).concat(line([[-.9, .7], [-.9, -.8], [.9, -.8], [.9, .7]])),
+  tac: line([[-1, .6], [-1, -.6], [-.5, 0], [0, -.7], [.5, 0], [1, -.6], [1, .6], [-1, .6]]),
+  biyik: line([[0, -.1], [.4, -.35], [.8, -.1], [1.2, -.35], [1, .2], [.5, .35], [0, .1], [-.5, .35], [-1, .2], [-1.2, -.35], [-.8, -.1], [-.4, -.35], [0, -.1]]),
+  papyon: line([[-1, -.6], [1, .6], [1, -.6], [-1, .6], [-1, -.6]]),
+  kalp: loop(heartPoint),
+  diger1: ring(0, 1), diger2: line([[0, 0], [1, 0], [1, 1], [0, 1], [0, 0]]),
+  diger3: line([[0, 0], [1, 1.7], [-1, 1.7], [0, 0]]),
+  diger4: line(Array.from({ length: 11 }, (_, i) => {
+    const r = i % 2 ? .45 : 1; return [r * Math.sin(i * .6283), -r * Math.cos(i * .6283)]; }))
+}).map(([name, p]) => ({ name, p: cloud(p) }));
+function classify(points) {
+  const c = cloud(points);
+  return templates.map(t => ({ name: t.name, d: (near(c, t.p) + near(t.p, c)) / 2 }))
+    .sort((a, b) => a.d - b.d)[0];
+}
+
+/* ---------- Eşyalar ---------- */
+let items = [], held = null, faces = [], faceMesh = null, tick = 0;
+const names = { gozluk: 'Gözlük', sapka: 'Şapka', tac: 'Taç', biyik: 'Bıyık', papyon: 'Papyon' };
+function addItem(type, x = W / 2, y = H / 2, w = Math.min(W, H) * .3) { items.push({ type, x, y, w, ang: 0, face: null }); }
+function clearItems() { items = []; held = null; }
+function recognise() {
+  const pts = dense(strokes);
+  if (pts.length < 10) return;
+  const best = classify(pts), xs = pts.map(p => p.x), ys = pts.map(p => p.y);
+  const x = (Math.min(...xs) + Math.max(...xs)) / 2, y = (Math.min(...ys) + Math.max(...ys)) / 2;
+  const w = Math.max(...xs) - Math.min(...xs);
+  if (best.d < .085 && names[best.name]) { addItem(best.name, x, y, Math.max(w, 120)); strokes = []; }
+  else if (best.d < .1 && best.name === 'kalp') {
+    const k = Math.max(w, 110) / 32;
+    makeSquare(build('Kalp', loop(a => ({ x: x + heartPoint(a).x * k, y: y + heartPoint(a).y * k }))));
+  } else detectSquare();
+}
+// Birim tasarımlar: genişlik yaklaşık 100
+function paint(type) {
+  const g = ctx, fill = (c, d) => { g.fillStyle = c; g.fill(new Path2D(d)); };
+  const stroke = (c, w, d) => { g.strokeStyle = c; g.lineWidth = w; g.stroke(new Path2D(d)); };
+  const shade = (a, b) => { const l = g.createLinearGradient(0, -30, 0, 30); l.addColorStop(0, a); l.addColorStop(1, b); return l; };
+  if (type === 'gozluk') {
+    for (const s of [-1, 1]) {
+      g.save(); g.scale(s, 1);
+      const lens = 'M8-10Q27-17 45-10Q47 14 27 16Q9 15 8-10Z';
+      fill(shade('#1c2b3acc', '#5b8fb066'), lens); stroke('#2a1a12', 4, lens);
+      stroke('#ffffffaa', 2, 'M15-6L25-8M15 0L19-2');
+      stroke('#2a1a12', 4, 'M45-8L56-13'); g.restore();
+    }
+    stroke('#2a1a12', 3.5, 'M-8-7Q0-13 8-7');
+  } else if (type === 'sapka') {
+    fill(shade('#4a4a55', '#0d0d12'), 'M-32 20L-29-40Q0-47 29-40L32 20Z');
+    fill('#b3202e', 'M-32 8L32 8L32 18L-32 18Z');
+    fill('#15151b', 'M-55 20Q0 8 55 20Q0 34-55 20Z');
+  } else if (type === 'tac') {
+    const d = 'M-48 24L-52-22L-26-2L0-32L26-2L52-22L48 24Z';
+    fill(shade('#ffe680', '#c98a00'), d); stroke('#8a5a00', 2, d);
+    [[-28, '#1565c0'], [0, '#c62828'], [28, '#2e7d32']].forEach(([x, c]) => fill(c, `M${x} 6l7 8-7 8-7-8z`));
+  } else if (type === 'biyik') {
+    fill(shade('#5a3a22', '#1e1008'), 'M0-6C14-18 28-6 36-2C44 2 50-4 50-12C58 8 36 20 20 14Q8 10 0 3Q-8 10-20 14C-36 20-58 8-50-12C-50-4-44 2-36-2C-28-6-14-18 0-6Z');
+  } else {
+    fill(shade('#ff5a67', '#8e0f1c'), 'M-8-6L-48-24Q-55 0-48 24L-8 6ZM8-6L48-24Q55 0 48 24L8 6Z');
+    fill('#a5121f', 'M-11-10h22v20h-22z');
+  }
+}
+// Eşyanın yüzdeki yeri
+function fit(type, f) {
+  const d = f.eye;
+  const at = (p, up) => ({ x: p.x + Math.sin(f.ang) * up, y: p.y - Math.cos(f.ang) * up });
+  if (type === 'gozluk') return { ...f.eyes, w: f.width * 1.02 };
+  if (type === 'sapka') return { ...at(f.top, d * .35), w: f.width * 1.15 };
+  if (type === 'tac') return { ...at(f.top, d * .25), w: f.width };
+  if (type === 'biyik') return { ...f.lip, w: d * 1.05 };
+  return { ...at(f.chin, -d * .5), w: d * 1.3 };
+}
+function itemsUpdate() {
+  const holding = finger.seen && finger.pinch;
+  if (held) {
+    if (holding) { held.it.x = finger.grip.x + held.dx; held.it.y = finger.grip.y + held.dy; return true; }
+    const it = held.it; held = null;
+    // Bırakılan yerde yüz varsa tak
+    const f = faces.find(f => Math.hypot(it.x - f.eyes.x, it.y - f.eyes.y) < f.width * 1.2);
+    it.face = f ? { ...f.eyes } : null;
+  }
+  if (holding && !held && !grab && !pull) {
+    const it = [...items].reverse().find(i => Math.hypot(i.x - finger.grip.x, i.y - finger.grip.y) < i.w * .6);
+    if (it) { it.face = null; current = null; held = { it, dx: it.x - finger.grip.x, dy: it.y - finger.grip.y }; return true; }
+  }
+  return false;
+}
+function itemsDraw() {
+  items.forEach(it => {
+    if (it.face) {
+      const f = faces.map(f => ({ f, d: Math.hypot(f.eyes.x - it.face.x, f.eyes.y - it.face.y) }))
+        .sort((a, b) => a.d - b.d)[0];
+      if (f && f.d < f.f.width * 1.5) {
+        const t = fit(it.type, f.f);
+        it.face = { ...f.f.eyes }; it.x = t.x; it.y = t.y; it.w = t.w; it.ang = f.f.ang;
+      }
+    }
+    ctx.save(); ctx.translate(it.x, it.y); ctx.rotate(it.ang); ctx.scale(it.w / 100, it.w / 100);
+    paint(it.type); ctx.restore();
+  });
+}
+// Yüz takibi yalnızca eşya varken, iki karede bir çalışır
+async function faceStep() {
+  if (!items.length || ++tick % 2) return;
+  if (!faceMesh) {
+    faceMesh = new FaceMesh({ locateFile: f => 'https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh@0.4.1633559619/' + f });
+    faceMesh.setOptions({ maxNumFaces: 3, minDetectionConfidence: .5, minTrackingConfidence: .5 });
+    faceMesh.onResults(r => {
+      faces = (r.multiFaceLandmarks || []).map(lm => {
+        const vw = video.videoWidth, vh = video.videoHeight, k = Math.max(W / vw, H / vh);
+        const px = i => ({ x: (mirror ? 1 - lm[i].x : lm[i].x) * vw * k + (W - vw * k) / 2, y: lm[i].y * vh * k + (H - vh * k) / 2 });
+        let a = px(33), b = px(263); if (a.x > b.x) [a, b] = [b, a];
+        return { eyes: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }, eye: dist(a, b), ang: Math.atan2(b.y - a.y, b.x - a.x),
+          width: dist(px(234), px(454)), top: px(10), chin: px(152), lip: { x: (px(2).x + px(0).x) / 2, y: (px(2).y + px(0).y) / 2 } };
+      });
+    });
+  }
+  try { await faceMesh.send({ image: video }); } catch (e) { console.error(e); }
+}
+// Panel düğmeleri
+Object.entries(names).forEach(([type, label]) => {
+  const b = document.createElement('button');
+  b.textContent = label + ' ekle'; b.onclick = () => addItem(type);
+  document.getElementById('panel').append(b);
+});
+return { clearItems, itemsUpdate, itemsDraw, recognise, faceStep };
+})();
+</script>
+<script>
+'use strict';
+let mirror = true, facing = 'user', pending = 0;
 const $ = id => document.getElementById(id);
 const video = $('video'), cv = $('draw'), ctx = cv.getContext('2d');
 const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
@@ -71,6 +227,7 @@ const finger = { x: 0, y: 0, seen: false, draw: false, pinch: false, depth: 1, s
 let spaceDown = false;
 
 function reset() {
+  clearItems(); pending = 0;
   mode = 'draw'; strokes = []; current = square = pull = box = grab = lock = hover = still = null;
   offFrames = 0;
   objects.concat(cube || []).forEach(o => scene.remove(o));
@@ -103,7 +260,7 @@ function finishStroke() {
   if (pts.length < 3 || extent(pts) < 40) return;
   strokes.forEach(st => st.born = 0);
   strokes.push({ pts: rdp(pts, clamp(extent(pts) * .06, 10, 40)), orig: pts });
-  detectSquare();
+  pending = performance.now();
 }
 
 /* ---------- Kare algılama ---------- */
@@ -367,6 +524,8 @@ function update(now) {
   const f = finger;
   const holding = f.seen && f.pinch;
   lost = holding ? 0 : lost + 1;
+  if (pending && !current && now - pending > 1500) { pending = 0; if (mode === 'draw') recognise(); }
+  if (itemsUpdate()) { armed = false; return; }
   if (lost > 6) {
     armed = true;
     if (grab) { settle(grab.o, true); grab = null; }
@@ -477,6 +636,7 @@ function render(now) {
     cube.quaternion.identity().slerp(TILT, pull.p);
   }
   renderer.render(scene, camera);
+  itemsDraw();
 
   if (finger.seen) {                // yalnızca işaret parmağı imleci
     dot(finger, 12, grab || pull ? '#06d6a0' : current ? '#ef476f' : '#ffffffcc');
@@ -488,7 +648,7 @@ function render(now) {
   const count = objects.length + ' cisim. ';
   const text = grab ? ['Cisim tutuluyor', 'Başka bir cismin üstüne götür ve parmaklarını ayır; tam oturur.']
     : mode === 'filled' ? [square.type + ' hazır', pull ? 'Dışarı çek: %' + Math.round(pull.p * 100) : 'Bir kenarından çimdikle tutup dışarı çek.']
-    : ['Çizim', count + 'Yeni şekil çiz ya da bir cismi çimdikle tut.'];
+    : ['Çizim', count + 'Şekil ya da eşya çiz; cisimleri çimdikle tut.'];
   if ($('mode').textContent !== text[0]) $('mode').textContent = text[0];
   if ($('hint').textContent !== text[1]) $('hint').textContent = text[1];
 }
@@ -501,10 +661,10 @@ function onResults(res) {
   const lm = res.multiHandLandmarks && res.multiHandLandmarks[0];
   if (!lm) { finger.seen = finger.draw = finger.pinch = false; return; }
   const vw = video.videoWidth, vh = video.videoHeight, k = Math.max(W / vw, H / vh);
-  const px = i => ({ x: (1 - lm[i].x) * vw * k + (W - vw * k) / 2, y: lm[i].y * vh * k + (H - vh * k) / 2 });
+  const px = i => ({ x: (mirror ? 1 - lm[i].x : lm[i].x) * vw * k + (W - vw * k) / 2, y: lm[i].y * vh * k + (H - vh * k) / 2 });
   // Dünya noktaları (metre): el dönse de oranlar bozulmaz. Eksenler aynaya göre çevrilir.
   const w = (res.multiHandWorldLandmarks || res.multiHandLandmarks)[0]
-    .map(p => new THREE.Vector3(-p.x, -p.y, -p.z));
+    .map(p => new THREE.Vector3(mirror ? -p.x : p.x, -p.y, -p.z));
   const palm = w[9].distanceTo(w[0]);
   const tip = px(8), thumb = px(4);
   const smooth = (o, t) => {
@@ -551,13 +711,13 @@ async function toggleCamera() {
       hands.setOptions({ maxNumHands: 1, modelComplexity: 1, minDetectionConfidence: .5, minTrackingConfidence: .5 });
       hands.onResults(onResults);
     }
-    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: 1280, height: 720 }, audio: false });
+    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: facing, width: 1280, height: 720 }, audio: false });
     video.srcObject = stream; await video.play();
     $('bCam').textContent = 'Kamerayı durdur (V)';
     const mine = stream;
     (async function track() {
       if (stream !== mine) return;
-      try { await hands.send({ image: video }); }
+      try { await hands.send({ image: video }); await faceStep(); }
       catch (e) { console.error(e); alert('El takibi çalışmadı. İnternet bağlantını kontrol edip sayfayı yenile.'); return toggleCameraOff(); }
       requestAnimationFrame(track);
     })();
@@ -640,6 +800,11 @@ function duplicate() {
   g.userData = { ...src.userData, on: null, face: false };
   scene.add(g); objects.push(g);
 }
+$('bFlip').onclick = () => {
+  facing = facing === 'user' ? 'environment' : 'user';
+  mirror = facing === 'user'; video.style.transform = mirror ? 'scaleX(-1)' : 'none';
+  if (stream) { toggleCameraOff(); toggleCamera(); }
+};
 const actions = { d: duplicate, e: house, v: toggleCamera, s: straighten, k: () => makeSquare(), c: makeCube, r: reset };
 Object.entries({ bCam: 'v', bLine: 's', bSquare: 'k', bCube: 'c', bReset: 'r', bCopy: 'd', bHouse: 'e' })
   .forEach(([id, key]) => $(id).onclick = e => { e.target.blur(); actions[key](); });
