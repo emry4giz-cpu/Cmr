@@ -29,6 +29,7 @@
   <button id="bSquare">Kare yap ve doldur (K)</button>
   <button id="bCube">Kübe çevir (C)</button>
   <button id="bHouse">Örnek ev (E)</button>
+  <button id="bCopy">Cismi çoğalt (D)</button>
   <button id="bReset">Sıfırla (R)</button>
 </div>
 
@@ -100,6 +101,7 @@ function finishStroke() {
   if (!current) return;
   const pts = current; current = null;
   if (pts.length < 3 || extent(pts) < 40) return;
+  strokes.forEach(st => st.born = 0);
   strokes.push({ pts: rdp(pts, clamp(extent(pts) * .06, 10, 40)), orig: pts });
   detectSquare();
 }
@@ -138,7 +140,7 @@ function build(type, points) {
   const xs = points.map(p => p.x), ys = points.map(p => p.y);
   const bw = Math.max(...xs) - Math.min(...xs), bh = Math.max(...ys) - Math.min(...ys);
   let kx = step(bw) / bw, ky = step(bh) / bh;
-  if (type === 'Daire' || type === 'Kare') kx = ky = step((bw + bh) / 2) / ((bw + bh) / 2);
+  if (['Daire', 'Kare', 'Yıldız', 'Kalp'].includes(type)) kx = ky = step((bw + bh) / 2) / ((bw + bh) / 2);
   let pts = points.map(p => ({ x: (p.x - c.x) * kx, y: (p.y - c.y) * ky }));
   if (type === 'Üçgen') {
     const w = bw * kx / 2, h = bh * ky / 2;
@@ -147,18 +149,59 @@ function build(type, points) {
   }
   const sides = pts.map((p, i) => dist(p, pts[(i + 1) % pts.length]));
   const r = mean(pts.map(p => Math.hypot(p.x, p.y)));
-  const depth = type === 'Daire' ? 2 * r : type === 'Üçgen' ? mean(sides) : Math.min(...sides);
+  const depth = type === 'Yıldız' || type === 'Kalp' ? r * .7 : type === 'Daire' ? 2 * r : type === 'Üçgen' ? mean(sides) : Math.min(...sides);
   return { type, x: c.x, y: c.y, pts, r, depth };
 }
 const circlePts = (x, y, r) => Array.from({ length: 48 }, (_, i) =>
   ({ x: x + r * Math.cos(i / 48 * 6.283), y: y + r * Math.sin(i / 48 * 6.283) }));
 
+// Kenarları sık noktalara böler
+const dense = list => list.flatMap(st => {
+  const p = st.orig || st.pts;
+  return p.slice(1).flatMap((b, i) => {
+    const a = p[i], n = Math.ceil(dist(a, b) / 4) || 1;
+    return Array.from({ length: n }, (_, j) => ({ x: a.x + (b.x - a.x) * j / n, y: a.y + (b.y - a.y) * j / n }));
+  });
+});
+function fitSpecial(list, h) {
+  const pts = dense(list), c = centre(dense([{ pts: h.concat(h[0]) }]));
+  const xs = h.map(p => p.x), ys = h.map(p => p.y);
+  const x0 = Math.min(...xs), y0 = Math.min(...ys), w = Math.max(...xs) - x0, t = Math.max(...ys) - y0;
+  // Yıldız: merkezden uzaklık profilinde 5 sivri uç
+  const r = Array(60).fill(0);
+  pts.forEach(p => {
+    const i = Math.floor((Math.atan2(p.y - c.y, p.x - c.x) / 6.2832 + .5) * 60) % 60;
+    r[i] = Math.max(r[i], dist(p, c));
+  });
+  r.forEach((v, i) => { if (!v) r[i] = r[(i + 59) % 60]; });
+  const max = Math.max(...r), min = Math.min(...r.filter(v => v));
+  const high = r.map(v => v > min + (max - min) * .5);
+  if (min / max < .68 && high.filter((v, i) => v && !high[(i + 59) % 60]).length === 5)
+    return build('Yıldız', Array.from({ length: 10 }, (_, i) => {
+      const a = i * .6283 - 1.5708, q = i % 2 ? .45 : 1;
+      return { x: x0 + w / 2 + Math.cos(a) * w / 1.9 * q, y: y0 + t / 2 + Math.sin(a) * w / 1.9 * q };
+    }));
+  // Kalp: üst ortada çentik, altta sivri uç
+  const column = k => pts.filter(p => Math.abs(p.x - x0 - w * k) < w * .06).map(p => p.y);
+  const l = column(.27), m = column(.5), rt = column(.73);
+  if (l.length && m.length && rt.length &&
+      Math.min(...m) - Math.max(Math.min(...l), Math.min(...rt)) > t * .08 &&
+      Math.max(...m) - Math.max(Math.max(...l), Math.max(...rt)) > t * .08)
+    return build('Kalp', Array.from({ length: 48 }, (_, i) => {
+      const a = i / 48 * 6.2832;
+      const y = 13 * Math.cos(a) - 5 * Math.cos(2 * a) - 2 * Math.cos(3 * a) - Math.cos(4 * a);
+      return { x: x0 + w / 2 + Math.sin(a) ** 3 * w / 2, y: y0 + t * (12 - y) / 29 };
+    }));
+  return null;
+}
 function fitShape(list) {
   const all = list.flatMap(st => st.orig || st.pts), tol = Math.max(50, extent(all) * .15);
   const ends = list.flatMap(st => [st.pts[0], st.pts[st.pts.length - 1]]);
   if (!ends.every((e, i) => ends.some((f, j) => i !== j && dist(e, f) < tol))) return null;
   const h = hull(all), A = area(h);
   if (h.length < 3 || A < 2500) return null;
+  const special = fitSpecial(list, h);
+  if (special) return special;
   const P = h.reduce((t, p, i) => t + dist(p, h[(i + 1) % h.length]), 0);
   if (12.566 * A / (P * P) > .86) {                       // yuvarlaklık
     const c = centre(h), r = Math.sqrt(A / Math.PI);
@@ -210,7 +253,7 @@ function buildMesh() {
     geo = new THREE.ExtrudeGeometry(sh, { depth: square.depth, bevelEnabled: false });
     geo.translate(0, 0, -square.depth / 2);
   }
-  const color = { Daire: 0xef476f, 'Üçgen': 0xffd166, Kare: 0x06d6a0, 'Dikdörtgen': 0x118ab2 }[square.type];
+  const color = { Daire: 0xef476f, 'Üçgen': 0xffd166, Kare: 0x06d6a0, 'Yıldız': 0xf4a900, Kalp: 0xe5383b, 'Dikdörtgen': 0x118ab2 }[square.type];
   cube.add(new THREE.Mesh(geo, new THREE.MeshLambertMaterial({ color, transparent: true, opacity: .9 })));
   cube.add(new THREE.LineSegments(new THREE.EdgesGeometry(geo), new THREE.LineBasicMaterial({ color: 0xffffff })));
   cube.scale.set(1, 1, .01);
@@ -249,13 +292,7 @@ function bake(o, f) {
   o.userData.r = Math.max(size.x, size.y) / 2;
   return size;
 }
-// Bırakınca: 90°'ye dikleşir; alttaki cisme göre oranlanıp çatı, kat ya da kapı/pencere olur
-function settle(o) {
-  const e = new THREE.Euler().setFromQuaternion(TILT.clone().invert().multiply(o.quaternion));
-  const q = v => Math.round(v / (Math.PI / 2)) * Math.PI / 2;
-  o.quaternion.copy(TILT).multiply(new THREE.Quaternion().setFromEuler(new THREE.Euler(q(e.x), q(e.y), q(e.z))));
-  o.scale.setScalar(Math.max(.5, Math.round(o.scale.x * 4) / 4));
-  let a = bake(o, new THREE.Vector3(1, 1, 1));
+function target(o, a) {
   const inv = TILT.clone().invert();
   let best = null;
   objects.forEach(b => {
@@ -267,9 +304,30 @@ function settle(o) {
     if (face || (Math.abs(d.x) < (a.x + bs.x) * .45 && d.y > 0 && gap < Math.max(90, bs.y * .5)))
       if (!best || gap < best.gap) best = { b, bs, d, gap, small, face };
   });
+  return best;
+}
+// Bırakınca: 90°'ye dikleşir; alttaki cisme göre oranlanıp çatı, kat ya da kapı/pencere olur
+function settle(o, drop) {
+  const e = new THREE.Euler().setFromQuaternion(TILT.clone().invert().multiply(o.quaternion));
+  const q = v => Math.round(v / (Math.PI / 2)) * Math.PI / 2;
+  o.quaternion.copy(TILT).multiply(new THREE.Quaternion().setFromEuler(new THREE.Euler(q(e.x), q(e.y), q(e.z))));
+  o.scale.setScalar(Math.max(.5, Math.round(o.scale.x * 4) / 4));
+  let a = bake(o, new THREE.Vector3(1, 1, 1));
+  const best = target(o, a);
   o.userData.on = best && best.b;
   o.userData.face = !!(best && best.face);
-  if (!best) return;
+  if (!best) {
+    if (!drop) return;
+    const old = o.position.clone();             // zemine indir, yakındakine bitiştir
+    const near = objects.find(b => b !== o && !b.userData.on &&
+      Math.abs(o.position.x - b.position.x) < (a.x + sizeOf(b).x) / 2 + 40);
+    if (near) {
+      const bs = sizeOf(near), side = o.position.x < near.position.x ? -1 : 1;
+      o.position.set(side * (a.x + bs.x) / 2, (a.y - bs.y) / 2, 0).applyQuaternion(TILT).add(near.position);
+    } else o.position.set(o.position.x, H / 2 - H * .85 + a.y / 2, 0);
+    carry(o, o.position.clone().sub(old));
+    return;
+  }
   const { b, bs, d, small, face } = best, old = o.position.clone(), f = new THREE.Vector3(1, 1, 1);
   const grid = v => Math.round(v / (bs.x / 8)) * (bs.x / 8);
   let x = grid(d.x), y, z = 0;
@@ -311,7 +369,7 @@ function update(now) {
   lost = holding ? 0 : lost + 1;
   if (lost > 6) {
     armed = true;
-    if (grab) { settle(grab.o); grab = null; }
+    if (grab) { settle(grab.o, true); grab = null; }
   }
   // Cisim tutma: her iki modda da geçerli
   if (holding && armed && !grab && !pull) {
@@ -321,6 +379,7 @@ function update(now) {
       .sort((a, b) => near(a) - near(b))[0];
     if (o) {
       current = null; o.userData.on = null;
+      objects.push(...objects.splice(objects.indexOf(o), 1));
       const z = o.position.z;
       grab = { o, z, depth: f.depth, spread: f.spread, scale: o.scale.x,
                hand: f.q.clone().invert(), obj: o.quaternion.clone(),
@@ -337,7 +396,7 @@ function update(now) {
       current.push({ x: f.x, y: f.y });
       if (!still || dist(f, still) > 14) still = { x: f.x, y: f.y, t: now };
       else if (now - still.t > 900) { lock = { x: f.x, y: f.y }; finishStroke(); }
-    } else if (current && ++offFrames > 6) finishStroke();
+    } else if (current && ++offFrames > 10) finishStroke();
     return;
   }
   if (mode === 'filled') {
@@ -393,7 +452,18 @@ function ring(p, t) {                                        // bekleme gösterg
 function render(now) {
   ctx.clearRect(0, 0, W, H);
   ctx.lineCap = ctx.lineJoin = 'round'; ctx.lineWidth = 6; ctx.strokeStyle = '#ffd166';
-  strokes.forEach(s => { path(s.pts); ctx.stroke(); });
+  strokes.forEach(s => {
+    if (current || !s.born) s.born = now;          // çizim sürerken bekle
+    ctx.globalAlpha = clamp((5000 - (now - s.born)) / 2000, 0, 1);
+    path(s.pts); ctx.stroke();
+  });
+  ctx.globalAlpha = 1;
+  strokes = strokes.filter(s => now - s.born < 5000);
+  ctx.save(); ctx.lineWidth = 2; ctx.strokeStyle = '#ffffff55';   // zemin
+  path([{ x: 0, y: H * .85 }, { x: W, y: H * .85 }]); ctx.stroke(); ctx.restore();
+  objects.forEach(o => o.children[1].material.color.set(0xffffff));
+  const base = grab && target(grab.o, sizeOf(grab.o));
+  if (base) base.b.children[1].material.color.set(0xffee00);      // konacağı yer
   if (current) { path(current); ctx.stroke(); }
 
   if (mode === 'filled') {
@@ -442,7 +512,13 @@ function onResults(res) {
     o.x += (t.x - o.x) * a; o.y += (t.y - o.y) * a;
   };
   smooth(finger.grip, { x: (tip.x + thumb.x) / 2, y: (tip.y + thumb.y) / 2 });
-  smooth(finger, tip);
+  // One Euro filtresi: dururken titremez, hızlıyken geride kalmaz
+  const t = performance.now(), dt = clamp((t - (finger.t || t - 33)) / 1000, .01, .1);
+  finger.t = t;
+  if (!finger.seen) { finger.x = tip.x; finger.y = tip.y; finger.speed = 0; }
+  finger.speed += (dist(tip, finger) / dt - finger.speed) * .4;
+  const alpha = 1 / (1 + 1 / (6.2832 * (1.2 + .02 * finger.speed) * dt));
+  finger.x += (tip.x - finger.x) * alpha; finger.y += (tip.y - finger.y) * alpha;
   // Derinlik: ekrandaki boy / gerçek boy (el döndüğünde değişmez)
   const pairs = [[0, 5], [0, 17], [5, 17]];
   const depth = mean(pairs.map(([a, b]) => dist(px(a), px(b)) / (Math.hypot(w[a].x - w[b].x, w[a].y - w[b].y) + .02)));
@@ -453,8 +529,10 @@ function onResults(res) {
   const up = w[9].clone().sub(w[0]).normalize(), side = w[5].clone().sub(w[17]);
   side.addScaledVector(up, -side.dot(up)).normalize();
   finger.q.setFromRotationMatrix(new THREE.Matrix4().makeBasis(side, up, side.clone().cross(up)));
-  const open = (t, p) => w[t].distanceTo(w[0]) > w[p].distanceTo(w[0]) * 1.15;
-  finger.draw = open(8, 6) && !open(12, 10) && !open(16, 14) && !open(20, 18);
+  // Parmak düzlüğü eklem açısından ölçülür: el hangi yöne dönük olursa olsun çalışır
+  const straight = (a, b, c) => w[b].clone().sub(w[a]).normalize().dot(w[c].clone().sub(w[b]).normalize());
+  const bent = [[9, 10, 12], [13, 14, 16], [17, 18, 20]].filter(f => straight(...f) < .6).length;
+  finger.draw = straight(5, 6, 8) > (finger.draw ? .55 : .8) && bent >= 2;
   finger.pinch = w[4].distanceTo(w[8]) / palm < (finger.pinch ? .55 : .35);
   finger.mouse = false; finger.seen = true;
 }
@@ -470,7 +548,7 @@ async function toggleCamera() {
   try {
     if (!hands) {
       hands = new Hands({ locateFile: f => 'https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/' + f });
-      hands.setOptions({ maxNumHands: 1, modelComplexity: 1, minDetectionConfidence: .6, minTrackingConfidence: .5 });
+      hands.setOptions({ maxNumHands: 1, modelComplexity: 1, minDetectionConfidence: .5, minTrackingConfidence: .5 });
       hands.onResults(onResults);
     }
     stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: 1280, height: 720 }, audio: false });
@@ -511,7 +589,7 @@ const up = () => {
   if (!finger.mouse) return;
   finger.mouse = finger.pinch = finger.seen = false;
   finishStroke(); cancelPull();
-  if (grab) { settle(grab.o); grab = null; }
+  if (grab) { settle(grab.o, true); grab = null; }
   armed = true;
 };
 cv.addEventListener('pointerup', up);
@@ -549,8 +627,21 @@ function house() {
   add('Dikdörtgen', 2, 3, 0, 1);
   add('Kare', 2, 2, -1.5, -1);
 }
-const actions = { e: house, v: toggleCamera, s: straighten, k: () => makeSquare(), c: makeCube, r: reset };
-Object.entries({ bCam: 'v', bLine: 's', bSquare: 'k', bCube: 'c', bReset: 'r', bHouse: 'e' })
+function duplicate() {
+  const src = objects[objects.length - 1];
+  if (!src) return;
+  const g = new THREE.Group();
+  src.children.forEach(m => {
+    const c = m.clone(); c.geometry = m.geometry.clone(); c.material = m.material.clone(); g.add(c);
+  });
+  g.quaternion.copy(src.quaternion); g.scale.copy(src.scale); g.position.copy(src.position);
+  g.position.x += sizeOf(src).x + 30;
+  if (g.position.x > W / 2 - 40) g.position.x -= 2 * sizeOf(src).x + 60;
+  g.userData = { ...src.userData, on: null, face: false };
+  scene.add(g); objects.push(g);
+}
+const actions = { d: duplicate, e: house, v: toggleCamera, s: straighten, k: () => makeSquare(), c: makeCube, r: reset };
+Object.entries({ bCam: 'v', bLine: 's', bSquare: 'k', bCube: 'c', bReset: 'r', bCopy: 'd', bHouse: 'e' })
   .forEach(([id, key]) => $(id).onclick = e => { e.target.blur(); actions[key](); });
 addEventListener('keydown', e => {
   if (e.code === 'Space') { e.preventDefault(); spaceDown = true; }
