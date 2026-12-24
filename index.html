@@ -38,163 +38,6 @@
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.js" crossorigin="anonymous"></script>
-<script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh@0.4.1633559619/face_mesh.js" crossorigin="anonymous"></script>
-<script>
-'use strict';
-const { clearItems, itemsUpdate, itemsDraw, recognise, faceStep } = (() => {
-/* Eşya tanıma, gerçekçi tasarımlar ve yüze takma */
-const line = v => v.slice(1).flatMap((b, i) => Array.from({ length: 16 }, (_, j) =>
-  ({ x: v[i][0] + (b[0] - v[i][0]) * j / 16, y: v[i][1] + (b[1] - v[i][1]) * j / 16 })));
-const loop = f => Array.from({ length: 80 }, (_, i) => f(i / 80 * 6.2832));
-const ring = (x, r) => loop(a => ({ x: x + r * Math.cos(a), y: r * Math.sin(a) }));
-const heartPoint = a => ({ x: 16 * Math.sin(a) ** 3,
-  y: -(13 * Math.cos(a) - 5 * Math.cos(2 * a) - 2 * Math.cos(3 * a) - Math.cos(4 * a)) });
-// Nokta bulutu: eşit aralıklı seyrelt, ortala, boyutu 1 yap
-function cloud(p) {
-  const xs = p.map(v => v.x), ys = p.map(v => v.y);
-  const x = (Math.max(...xs) + Math.min(...xs)) / 2, y = (Math.max(...ys) + Math.min(...ys)) / 2;
-  const n = Math.max(Math.max(...xs) - x, Math.max(...ys) - y) * 2 || 1;
-  const out = [];
-  p.forEach(v => {
-    const q = { x: (v.x - x) / n, y: (v.y - y) / n };
-    if (out.every(o => Math.hypot(o.x - q.x, o.y - q.y) > .03)) out.push(q);
-  });
-  return out;
-}
-const near = (a, b) => a.reduce((s, p) => s + Math.min(...b.map(q => Math.hypot(p.x - q.x, p.y - q.y))), 0) / a.length;
-const templates = Object.entries({
-  gozluk: ring(-1, .8).concat(ring(1, .8), line([[-.2, 0], [.2, 0]])),
-  sapka: line([[-1.5, .7], [1.5, .7]]).concat(line([[-.9, .7], [-.9, -.8], [.9, -.8], [.9, .7]])),
-  tac: line([[-1, .6], [-1, -.6], [-.5, 0], [0, -.7], [.5, 0], [1, -.6], [1, .6], [-1, .6]]),
-  kalp: loop(heartPoint),
-  diger1: ring(0, 1), diger2: line([[0, 0], [1, 0], [1, 1], [0, 1], [0, 0]]),
-  diger3: line([[0, 0], [1, 1.7], [-1, 1.7], [0, 0]]),
-  diger4: line(Array.from({ length: 11 }, (_, i) => {
-    const r = i % 2 ? .45 : 1; return [r * Math.sin(i * .6283), -r * Math.cos(i * .6283)]; }))
-}).map(([name, p]) => ({ name, p: cloud(p) }));
-function classify(points) {
-  const c = cloud(points);
-  return templates.map(t => ({ name: t.name, d: (near(c, t.p) + near(t.p, c)) / 2 }))
-    .sort((a, b) => a.d - b.d)[0];
-}
-
-/* ---------- Eşyalar ---------- */
-let items = [], held = null, faces = [], faceMesh = null, tick = 0;
-const names = { gozluk: 'Gözlük', sapka: 'Şapka', tac: 'Taç' };
-function addItem(type, x = W / 2, y = H / 2, w = Math.min(W, H) * .3) { items.push({ type, x, y, w, ang: 0, face: null }); }
-function clearItems() { items = []; held = null; }
-function recognise() {
-  const pts = dense(strokes);
-  if (pts.length < 10) return;
-  const best = classify(pts), xs = pts.map(p => p.x), ys = pts.map(p => p.y);
-  const x = (Math.min(...xs) + Math.max(...xs)) / 2, y = (Math.min(...ys) + Math.max(...ys)) / 2;
-  const w = Math.max(...xs) - Math.min(...xs);
-  if (best.d < .06 && names[best.name]) { addItem(best.name, x, y, Math.max(w, 120)); strokes = []; }
-  else if (best.d < .1 && best.name === 'kalp') {
-    const k = Math.max(w, 110) / 32;
-    makeSquare(build('Kalp', loop(a => ({ x: x + heartPoint(a).x * k, y: y + heartPoint(a).y * k }))));
-  } else {
-    detectSquare();
-    if (!strokes.length || best.d > .09) return;
-    const h = Math.max(...ys) - Math.min(...ys), r = (w + h) / 4;
-    const star = Array.from({ length: 10 }, (_, i) => {
-      const q = i % 2 ? .45 : 1; return { x: x + r * q * Math.sin(i * .6283), y: y - r * q * Math.cos(i * .6283) }; });
-    const shape = { diger1: () => build('Daire', circlePts(x, y, r)),
-      diger2: () => build('Kare', rect({ x, y }, w, h, 0)),
-      diger3: () => build('Üçgen', [{ x, y: y - h / 2 }, { x: x + w / 2, y: y + h / 2 }, { x: x - w / 2, y: y + h / 2 }]),
-      diger4: () => build('Yıldız', star) }[best.name];
-    if (shape && r > 30) makeSquare(shape());
-  }
-}
-// Birim tasarımlar: genişlik yaklaşık 100
-function paint(type) {
-  const g = ctx, fill = (c, d) => { g.fillStyle = c; g.fill(new Path2D(d)); };
-  const stroke = (c, w, d) => { g.strokeStyle = c; g.lineWidth = w; g.stroke(new Path2D(d)); };
-  const shade = (a, b) => { const l = g.createLinearGradient(0, -30, 0, 30); l.addColorStop(0, a); l.addColorStop(1, b); return l; };
-  if (type === 'gozluk') {
-    for (const s of [-1, 1]) {
-      g.save(); g.scale(s, 1);
-      const lens = 'M8-10Q27-17 45-10Q47 14 27 16Q9 15 8-10Z';
-      fill(shade('#1c2b3acc', '#5b8fb066'), lens); stroke('#2a1a12', 4, lens);
-      stroke('#ffffffaa', 2, 'M15-6L25-8M15 0L19-2');
-      stroke('#2a1a12', 4, 'M45-8L56-13'); g.restore();
-    }
-    stroke('#2a1a12', 3.5, 'M-8-7Q0-13 8-7');
-  } else if (type === 'sapka') {
-    fill(shade('#4a4a55', '#0d0d12'), 'M-32 20L-29-40Q0-47 29-40L32 20Z');
-    fill('#b3202e', 'M-32 8L32 8L32 18L-32 18Z');
-    fill('#15151b', 'M-55 20Q0 8 55 20Q0 34-55 20Z');
-  } else if (type === 'tac') {
-    const d = 'M-48 24L-52-22L-26-2L0-32L26-2L52-22L48 24Z';
-    fill(shade('#ffe680', '#c98a00'), d); stroke('#8a5a00', 2, d);
-    [[-28, '#1565c0'], [0, '#c62828'], [28, '#2e7d32']].forEach(([x, c]) => fill(c, `M${x} 6l7 8-7 8-7-8z`));
-  }
-}
-// Eşyanın yüzdeki yeri
-function fit(type, f) {
-  const d = f.eye;
-  const at = (p, up) => ({ x: p.x + Math.sin(f.ang) * up, y: p.y - Math.cos(f.ang) * up });
-  if (type === 'gozluk') return { ...f.eyes, w: f.width * 1.02 };
-  if (type === 'sapka') return { ...at(f.top, d * .35), w: f.width * 1.15 };
-  if (type === 'tac') return { ...at(f.top, d * .25), w: f.width };
-  return f.eyes;
-}
-function itemsUpdate() {
-  const holding = finger.seen && finger.pinch;
-  if (held) {
-    if (holding) { held.it.x = finger.grip.x + held.dx; held.it.y = finger.grip.y + held.dy; return true; }
-    const it = held.it; held = null;
-    // Bırakılan yerde yüz varsa tak
-    const f = faces.find(f => Math.hypot(it.x - f.eyes.x, it.y - f.eyes.y) < f.width * 1.2);
-    it.face = f ? { ...f.eyes } : null;
-  }
-  if (holding && !held && !grab && !pull) {
-    const it = [...items].reverse().find(i => Math.hypot(i.x - finger.grip.x, i.y - finger.grip.y) < i.w * .6);
-    if (it) { it.face = null; current = null; held = { it, dx: it.x - finger.grip.x, dy: it.y - finger.grip.y }; return true; }
-  }
-  return false;
-}
-function itemsDraw() {
-  items.forEach(it => {
-    if (it.face) {
-      const f = faces.map(f => ({ f, d: Math.hypot(f.eyes.x - it.face.x, f.eyes.y - it.face.y) }))
-        .sort((a, b) => a.d - b.d)[0];
-      if (f && f.d < f.f.width * 1.5) {
-        const t = fit(it.type, f.f);
-        it.face = { ...f.f.eyes }; it.x = t.x; it.y = t.y; it.w = t.w; it.ang = f.f.ang;
-      }
-    }
-    ctx.save(); ctx.translate(it.x, it.y); ctx.rotate(it.ang); ctx.scale(it.w / 100, it.w / 100);
-    paint(it.type); ctx.restore();
-  });
-}
-// Yüz takibi yalnızca eşya varken, iki karede bir çalışır
-async function faceStep() {
-  if (!items.length || ++tick % 2) return;
-  if (!faceMesh) {
-    faceMesh = new FaceMesh({ locateFile: f => 'https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh@0.4.1633559619/' + f });
-    faceMesh.setOptions({ maxNumFaces: 3, minDetectionConfidence: .5, minTrackingConfidence: .5 });
-    faceMesh.onResults(r => {
-      faces = (r.multiFaceLandmarks || []).map(lm => {
-        const vw = video.videoWidth, vh = video.videoHeight, k = Math.max(W / vw, H / vh);
-        const px = i => ({ x: (mirror ? 1 - lm[i].x : lm[i].x) * vw * k + (W - vw * k) / 2, y: lm[i].y * vh * k + (H - vh * k) / 2 });
-        let a = px(33), b = px(263); if (a.x > b.x) [a, b] = [b, a];
-        return { eyes: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }, eye: dist(a, b), ang: Math.atan2(b.y - a.y, b.x - a.x),
-          width: dist(px(234), px(454)), top: px(10), chin: px(152), lip: { x: (px(2).x + px(0).x) / 2, y: (px(2).y + px(0).y) / 2 } };
-      });
-    });
-  }
-  try { await faceMesh.send({ image: video }); } catch (e) { console.error(e); }
-}
-// Panel düğmeleri
-Object.entries(names).forEach(([type, label]) => {
-  const b = document.createElement('button');
-  b.textContent = label + ' ekle'; b.onclick = () => addItem(type);
-  document.getElementById('panel').append(b);
-});
-return { clearItems, itemsUpdate, itemsDraw, recognise, faceStep };
-})();
-</script>
 <script>
 'use strict';
 let mirror = true, facing = 'user', pending = 0;
@@ -232,7 +75,7 @@ const finger = { x: 0, y: 0, seen: false, draw: false, pinch: false, depth: 1, s
 let spaceDown = false;
 
 function reset() {
-  clearItems(); pending = 0;
+  pending = 0;
   mode = 'draw'; strokes = []; current = square = pull = box = grab = lock = hover = still = null;
   offFrames = 0;
   objects.concat(cube || []).forEach(o => scene.remove(o));
@@ -356,32 +199,61 @@ function fitSpecial(list, h) {
     }));
   return null;
 }
+const heartPoint = a => ({ x: 16 * Math.sin(a) ** 3,
+  y: -(13 * Math.cos(a) - 5 * Math.cos(2 * a) - 2 * Math.cos(3 * a) - Math.cos(4 * a)) });
+// Nokta bulutunu ortalayıp boyutunu 1 yapar
+function cloud(p) {
+  const xs = p.map(v => v.x), ys = p.map(v => v.y);
+  const x = (Math.max(...xs) + Math.min(...xs)) / 2, y = (Math.max(...ys) + Math.min(...ys)) / 2;
+  const n = Math.max(Math.max(...xs) - x, Math.max(...ys) - y) * 2 || 1;
+  return p.map(v => ({ x: (v.x - x) / n, y: (v.y - y) / n }));
+}
+const gapTo = (a, b) => mean(a.map(p => Math.min(...b.map(q => dist(p, q)))));
+const unlike = (a, b) => (gapTo(a, b) + gapTo(b, a)) / 2;
+// Şekli saran en küçük (döndürülmüş) dikdörtgen
+function minRect(h) {
+  let best;
+  h.forEach((p, i) => {
+    const q = h[(i + 1) % h.length], a = Math.atan2(q.y - p.y, q.x - p.x), c = Math.cos(a), n = Math.sin(a);
+    const u = h.map(v => v.x * c + v.y * n), v = h.map(v => v.y * c - v.x * n);
+    const w = Math.max(...u) - Math.min(...u), t = Math.max(...v) - Math.min(...v);
+    const um = (Math.max(...u) + Math.min(...u)) / 2, vm = (Math.max(...v) + Math.min(...v)) / 2;
+    if (!best || w * t < best.w * best.h) best = { w, h: t, a, x: um * c - vm * n, y: um * n + vm * c };
+  });
+  return best;
+}
 function fitShape(list) {
   const all = list.flatMap(st => st.orig || st.pts), tol = Math.max(60, extent(all) * .3);
   const ends = list.flatMap(st => [st.pts[0], st.pts[st.pts.length - 1]]);
   if (!ends.every((e, i) => ends.some((f, j) => i !== j && dist(e, f) < tol))) return null;
   const h = hull(all), A = area(h);
   if (h.length < 3 || A < 2500) return null;
-  const special = fitSpecial(list, h);
-  if (special) return special;
-  const P = h.reduce((t, p, i) => t + dist(p, h[(i + 1) % h.length]), 0);
-  if (12.566 * A / (P * P) > .86) {                       // yuvarlaklık
-    const c = centre(h), r = Math.sqrt(A / Math.PI);
-    return build('Daire', circlePts(c.x, c.y, r));
+  const m = minRect(h), pts = dense(list);
+  if (A / (m.w * m.h) < .82) {                         // yıldız ve kalp adayları
+    const special = fitSpecial(list, h);
+    if (special) return special;
+    const xs = h.map(p => p.x), ys = h.map(p => p.y), x = Math.min(...xs), y = Math.min(...ys);
+    const heart = Array.from({ length: 60 }, (_, i) => heartPoint(i / 60 * 6.2832));
+    if (unlike(cloud(pts), cloud(heart)) < .045)
+      return build('Kalp', heart.map(p => ({ x: x + (p.x + 16) / 32 * (Math.max(...xs) - x),
+        y: y + (p.y + 12) / 29 * (Math.max(...ys) - y) })));
   }
   const tri = reduce(h, 3);
-  if (area(tri) / A > .83) return build('Üçgen', tri);
-  const q = reduce(h, 4);
-  if (q.length < 4 || area(q) / A < .8) return null;
-  let w = (dist(q[0], q[1]) + dist(q[2], q[3])) / 2, t = (dist(q[1], q[2]) + dist(q[3], q[0])) / 2;
-  let ang = Math.atan2(q[1].y - q[0].y, q[1].x - q[0].x);
+  if (area(tri) / A > .76) return build('Üçgen', tri);
+  // Noktalar dikdörtgen kenarına mı elipse mi daha yakın?
+  const c = Math.cos(m.a), n = Math.sin(m.a);
+  const uv = pts.map(p => [((p.x - m.x) * c + (p.y - m.y) * n) / (m.w / 2), ((p.y - m.y) * c - (p.x - m.x) * n) / (m.h / 2)]);
+  const error = f => { const d = uv.map(f), k = mean(d); return mean(d.map(v => Math.abs(v - k))); };
+  if (error(([u, v]) => Math.hypot(u, v)) < error(([u, v]) => Math.max(Math.abs(u), Math.abs(v))))
+    return build('Daire', circlePts(m.x, m.y, (m.w + m.h) / 4));
+  let ang = m.a, w = m.w * .95, t = m.h * .95;
   const turns = Math.round(ang / (Math.PI / 2));
   ang -= turns * Math.PI / 2;
   if (turns % 2) [w, t] = [t, w];
   const sq = Math.min(w, t) / Math.max(w, t) > .8;
   if (sq) w = t = (w + t) / 2;
   if (Math.abs(ang) < .35) ang = 0;
-  return build(sq ? 'Kare' : 'Dikdörtgen', rect(centre(q), w, t, ang));
+  return build(sq ? 'Kare' : 'Dikdörtgen', rect(m, w, t, ang));
 }
 function rect(c, w, h, ang) {
   return [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([i, j]) => ({
@@ -472,12 +344,13 @@ function target(o, a) {
 let surfaces = [], sdrag = null, scan = null;
 // Kamera görüntüsünde cismin altındaki en belirgin yatay kenarı (masa, dolap üstü) arar
 function findEdge(x, bottom, width) {
-  if (!stream || mirror || !video.videoWidth) return null;
+  if (!stream || !video.videoWidth) return null;
   scan = scan || document.createElement('canvas');
   const n = 240 / W; scan.width = 240; scan.height = Math.round(H * n);
   const g = scan.getContext('2d', { willReadFrequently: true });
   const k = Math.max(W / video.videoWidth, H / video.videoHeight);
   const vw = video.videoWidth * k, vh = video.videoHeight * k;
+  if (mirror) { g.translate(scan.width, 0); g.scale(-1, 1); }
   g.drawImage(video, (W - vw) / 2 * n, (H - vh) / 2 * n, vw * n, vh * n);
   const px = g.getImageData(0, 0, scan.width, scan.height).data;
   const lum = (i, j) => { const p = (j * scan.width + i) * 4; return px[p] * .3 + px[p + 1] * .6 + px[p + 2] * .1; };
@@ -492,9 +365,38 @@ function findEdge(x, bottom, width) {
   }
   return best;
 }
+// Nesne tanıma modeli masa, yatak, koltuk gibi eşyaları bulup üstlerine yüzey koyar
+let found = [], detector = null;
+const loadScript = src => new Promise((ok, fail) => {
+  const el = document.createElement('script');
+  el.src = src; el.onload = ok; el.onerror = fail; document.head.append(el);
+});
+async function watchFurniture() {
+  try {
+    if (!detector) {
+      await loadScript('https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js');
+      await loadScript('https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js');
+      detector = await cocoSsd.load();
+    }
+    if (stream && video.videoWidth) {
+      const list = await detector.detect(video, 10, .35);
+      const k = Math.max(W / video.videoWidth, H / video.videoHeight);
+      const ox = (W - video.videoWidth * k) / 2, oy = (H - video.videoHeight * k) / 2;
+      const next = list.filter(d => ['dining table', 'bed', 'couch', 'bench', 'chair', 'refrigerator', 'oven', 'sink'].includes(d.class))
+        .map(d => {
+          const [x, y, w, t] = d.bbox, a = x * k + ox, b = (x + w) * k + ox;
+          const depth = ['dining table', 'bed'].includes(d.class) ? .15 : 0;
+          return { x1: mirror ? W - b : a, x2: mirror ? W - a : b, y: (y + t * depth) * k + oy };
+        });
+      if (next.length) found = next;          // el masayı kapatırsa son bilinen kalır
+    }
+  } catch (e) { console.error('Eşya tanıma yüklenemedi', e); }
+  setTimeout(watchFurniture, 2500);
+}
+watchFurniture();
 // Önce elle işaretlenen yüzey, sonra otomatik kenar, yoksa zemin
 function floorFor(x, bottom, width) {
-  const inside = surfaces.filter(f => x >= f.x1 - width / 2 && x <= f.x2 + width / 2);
+  const inside = surfaces.concat(found).filter(f => x >= f.x1 - width / 2 && x <= f.x2 + width / 2);
   const marked = inside.filter(f => Math.abs(f.y - bottom) < 160)
     .sort((a, b) => Math.abs(a.y - bottom) - Math.abs(b.y - bottom))[0]
     || inside.filter(f => f.y > bottom).sort((a, b) => a.y - b.y)[0];
@@ -564,8 +466,7 @@ function update(now) {
   const f = finger;
   const holding = f.seen && f.pinch;
   lost = holding ? 0 : lost + 1;
-  if (pending && !current && now - pending > 1500) { pending = 0; if (mode === 'draw') recognise(); }
-  if (itemsUpdate()) { armed = false; return; }
+  if (pending && !current && now - pending > 1100) { pending = 0; if (mode === 'draw') detectSquare(); }
   if (lost > 6) {
     armed = true;
     if (grab) { settle(grab.o, true); grab = null; }
@@ -679,6 +580,8 @@ function render(now) {
   ctx.strokeStyle = '#06d6a0'; ctx.lineWidth = 3;
   surfaces.forEach(f => { path([{ x: f.x1, y: f.y }, { x: f.x2, y: f.y }]); ctx.stroke(); });
   surfaces.forEach(f => { dot({ x: f.x1, y: f.y }, 14, '#06d6a0'); dot({ x: f.x2, y: f.y }, 14, '#06d6a0'); });
+  ctx.setLineDash([12, 8]); ctx.strokeStyle = '#ffee00';
+  found.forEach(f => { path([{ x: f.x1, y: f.y }, { x: f.x2, y: f.y }]); ctx.stroke(); });
   ctx.restore();
   objects.forEach(o => o.children[1].material.color.set(0xffffff));
   const base = grab && target(grab.o, sizeOf(grab.o));
@@ -696,7 +599,6 @@ function render(now) {
     cube.quaternion.identity().slerp(TILT, pull.p);
   }
   renderer.render(scene, camera);
-  itemsDraw();
 
   if (finger.seen) {                // yalnızca işaret parmağı imleci
     dot(finger, 12, grab || pull ? '#06d6a0' : current ? '#ef476f' : '#ffffffcc');
@@ -777,7 +679,7 @@ async function toggleCamera() {
     const mine = stream;
     (async function track() {
       if (stream !== mine) return;
-      try { await hands.send({ image: video }); await faceStep(); }
+      try { await hands.send({ image: video }); }
       catch (e) { console.error(e); alert('El takibi çalışmadı. İnternet bağlantını kontrol edip sayfayı yenile.'); return toggleCameraOff(); }
       requestAnimationFrame(track);
     })();
