@@ -1,0 +1,386 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Parmakla Küp Atölyesi</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { overflow: hidden; background: #14213d; color: #fff; font: 14px system-ui, sans-serif; touch-action: none; }
+  video, canvas { position: fixed; inset: 0; width: 100%; height: 100%; }
+  video { object-fit: cover; transform: scaleX(-1); }   /* aynalama */
+  #gl { pointer-events: none; }
+  #status, #panel { position: fixed; z-index: 2; background: #14213dd9; border-radius: 12px; }
+  #status { top: 12px; left: 12px; padding: 10px 16px; max-width: min(460px, 70vw); }
+  #mode { font-size: 20px; font-weight: 700; color: #ffd166; }
+  #panel { right: 12px; bottom: 12px; padding: 10px; display: grid; gap: 6px; width: 190px; }
+  button { padding: 9px; border: 0; border-radius: 8px; background: #fff; color: #14213d; font-weight: 600; cursor: pointer; }
+  button:focus-visible { outline: 3px solid #ffd166; }
+</style>
+</head>
+<body>
+<video id="video" autoplay playsinline muted></video>
+<canvas id="draw"></canvas>
+<canvas id="gl"></canvas>
+<div id="status" aria-live="polite"><div id="mode"></div><div id="hint"></div></div>
+<div id="panel">
+  <button id="bCam">Kamerayı başlat (V)</button>
+  <button id="bLine">Çizgiyi düzleştir (S)</button>
+  <button id="bSquare">Kare yap ve doldur (K)</button>
+  <button id="bCube">Kübe çevir (C)</button>
+  <button id="bReset">Sıfırla (R)</button>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.js" crossorigin="anonymous"></script>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const video = $('video'), cv = $('draw'), ctx = cv.getContext('2d');
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+let W, H;
+
+/* ---------- Three.js: z=0 düzleminde 1 birim = 1 piksel ---------- */
+const renderer = new THREE.WebGLRenderer({ canvas: $('gl'), alpha: true, antialias: true });
+const scene = new THREE.Scene(), camera = new THREE.PerspectiveCamera(45, 1, 1, 10000);
+scene.add(new THREE.AmbientLight(0xffffff, .55));
+const light = new THREE.DirectionalLight(0xffffff, .7);
+light.position.set(-1, 2, 3); scene.add(light);
+const geo = new THREE.BoxGeometry(1, 1, 1);
+const cube = new THREE.Mesh(geo, [0xef476f, 0xf78c6b, 0xffd166, 0x06d6a0, 0x118ab2, 0x7b5cd6]
+  .map(color => new THREE.MeshLambertMaterial({ color, transparent: true, opacity: .9 })));
+cube.add(new THREE.LineSegments(new THREE.EdgesGeometry(geo), new THREE.LineBasicMaterial({ color: 0xffffff })));
+cube.visible = false; scene.add(cube);
+
+function resize() {
+  W = cv.width = innerWidth; H = cv.height = innerHeight;
+  renderer.setSize(W, H, false);
+  camera.aspect = W / H;
+  camera.position.z = H / 2 / Math.tan(THREE.MathUtils.degToRad(22.5));
+  camera.updateProjectionMatrix();
+}
+addEventListener('resize', resize); resize();
+
+/* ---------- Uygulama durumu ---------- */
+let mode, strokes, current, square, pull, box, grab, lock, hover, still, offFrames;
+// Parmak / fare girdisi
+const finger = { x: 0, y: 0, seen: false, draw: false, pinch: false, size: 1 };
+let spaceDown = false;
+
+function reset() {
+  mode = 'draw'; strokes = []; current = square = pull = box = grab = lock = hover = still = null;
+  offFrames = 0; cube.visible = false;
+}
+reset();
+
+/* ---------- Çizgi düzleştirme (Ramer-Douglas-Peucker) ---------- */
+function segDist(p, a, b) {
+  const dx = b.x - a.x, dy = b.y - a.y, l = dx * dx + dy * dy;
+  const t = l ? clamp(((p.x - a.x) * dx + (p.y - a.y) * dy) / l, 0, 1) : 0;
+  return Math.hypot(p.x - a.x - t * dx, p.y - a.y - t * dy);
+}
+function rdp(pts, eps) {
+  let max = 0, idx = 0;
+  for (let i = 1; i < pts.length - 1; i++) {
+    const d = segDist(pts[i], pts[0], pts[pts.length - 1]);
+    if (d > max) { max = d; idx = i; }
+  }
+  if (max <= eps) return [pts[0], pts[pts.length - 1]];
+  return rdp(pts.slice(0, idx + 1), eps).slice(0, -1).concat(rdp(pts.slice(idx), eps));
+}
+function extent(pts) {
+  const xs = pts.map(p => p.x), ys = pts.map(p => p.y);
+  return Math.hypot(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys));
+}
+function finishStroke() {
+  if (!current) return;
+  const pts = current; current = null;
+  if (pts.length < 3 || extent(pts) < 40) return;
+  strokes.push({ pts: rdp(pts, clamp(extent(pts) * .06, 10, 40)) });
+  detectSquare();
+}
+
+/* ---------- Kare algılama ---------- */
+const cross = (o, a, b) => (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+function hull(points) {
+  const p = [...points].sort((a, b) => a.x - b.x || a.y - b.y);
+  const half = list => {
+    const h = [];
+    for (const q of list) {
+      while (h.length > 1 && cross(h[h.length - 2], h[h.length - 1], q) <= 0) h.pop();
+      h.push(q);
+    }
+    h.pop(); return h;
+  };
+  return half(p).concat(half([...p].reverse()));
+}
+const area = p => Math.abs(p.reduce((s, a, i) => {
+  const b = p[(i + 1) % p.length]; return s + a.x * b.y - b.x * a.y;
+}, 0)) / 2;
+
+function fitSquare(list) {
+  const all = list.flatMap(s => s.pts), tol = Math.max(50, extent(all) * .15);
+  // Kapalılık: her çizgi ucunun yakınında başka bir uç olmalı
+  const ends = list.flatMap(s => [s.pts[0], s.pts[s.pts.length - 1]]);
+  if (!ends.every((e, i) => ends.some((f, j) => i !== j && dist(e, f) < tol))) return null;
+  const q = hull(all);
+  if (q.length < 4) return null;
+  const full = area(q);
+  // En az alan katan köşeleri atarak 4 köşeye indir
+  while (q.length > 4) {
+    const a = q.map((p, i) => Math.abs(cross(q[(i + q.length - 1) % q.length], p, q[(i + 1) % q.length])));
+    q.splice(a.indexOf(Math.min(...a)), 1);
+  }
+  if (area(q) / full < .8) return null;               // daire vb. elenir
+  for (let i = 0; i < 4; i++) {                       // köşe açıları yaklaşık 90°
+    const p = q[i], a = q[(i + 3) % 4], b = q[(i + 1) % 4];
+    const cos = ((a.x - p.x) * (b.x - p.x) + (a.y - p.y) * (b.y - p.y)) / (dist(a, p) * dist(b, p));
+    if (Math.abs(cos) > .5) return null;
+  }
+  let w = (dist(q[0], q[1]) + dist(q[2], q[3])) / 2, h = (dist(q[1], q[2]) + dist(q[3], q[0])) / 2;
+  let ang = Math.atan2(q[1].y - q[0].y, q[1].x - q[0].x);
+  const turns = Math.round(ang / (Math.PI / 2));
+  ang -= turns * Math.PI / 2;
+  if (turns % 2) [w, h] = [h, w];
+  if (Math.min(w, h) < 50) return null;
+  if (Math.min(w, h) / Math.max(w, h) > .75) w = h = (w + h) / 2;   // kareye oturt
+  if (Math.abs(ang) < .21) ang = 0;
+  return { x: q.reduce((s, p) => s + p.x, 0) / 4, y: q.reduce((s, p) => s + p.y, 0) / 4, w, h, ang };
+}
+function detectSquare() {
+  const found = fitSquare(strokes.slice(-1)) || fitSquare(strokes);
+  if (found) makeSquare(found);
+}
+function makeSquare(s) {
+  const size = Math.min(W, H) * .3;
+  square = s || { x: W / 2, y: H / 2, w: size, h: size, ang: 0 };
+  strokes = []; current = pull = box = grab = null; mode = 'filled'; cube.visible = false;
+}
+function corners(s) {
+  const c = Math.cos(s.ang), n = Math.sin(s.ang);
+  return [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([i, j]) => ({
+    x: s.x + i * s.w / 2 * c - j * s.h / 2 * n, y: s.y + i * s.w / 2 * n + j * s.h / 2 * c }));
+}
+
+/* ---------- Küp ---------- */
+function makeCube() {
+  if (!square) makeSquare();
+  const size = (square.w + square.h) / 2;
+  box = { x: square.x - W / 2, y: H / 2 - square.y, z: -size / 2, s: size,
+          rx: .45, ry: -.6, vx: 0, vy: 0, born: performance.now() };
+  mode = 'cube'; pull = null; grab = null; hover = null; lock = true;
+}
+// Küp merkezinin ekrandaki konumu ve ölçeği
+function onScreen() {
+  const k = camera.position.z / (camera.position.z - box.z);
+  return { x: W / 2 + box.x * k, y: H / 2 - box.y * k, k };
+}
+function startGrab(by) {
+  const p = onScreen();
+  grab = { by, dx: p.x - finger.x, dy: p.y - finger.y, size: finger.size, z: box.z };
+  still = null;
+}
+
+/* ---------- Her karede etkileşim mantığı ---------- */
+function update(now) {
+  const f = finger;
+  if (mode === 'draw') {
+    const want = f.seen && (f.draw || spaceDown);
+    if (lock && (!want || dist(f, lock) > 35)) lock = null;
+    if (want && !lock) {
+      offFrames = 0;
+      if (!current) { current = []; still = { x: f.x, y: f.y, t: now }; }
+      current.push({ x: f.x, y: f.y });
+      if (!still || dist(f, still) > 14) still = { x: f.x, y: f.y, t: now };
+      else if (now - still.t > 900) { lock = { x: f.x, y: f.y }; finishStroke(); }  // bekle → düzleştir
+    } else if (current && ++offFrames > 6) finishStroke();
+  } else if (mode === 'filled') {
+    if (!pull) {
+      const c = f.seen && corners(square).find(c => dist(c, f) < 50);
+      if (!c) hover = null;
+      else if (!hover) hover = { t: now };
+      else if (f.pinch || now - hover.t > 350) pull = { c, y: f.y, p: 0 };
+    } else {
+      if (f.seen) pull.p = clamp((pull.y - f.y) / (square.h * .8), 0, 1);
+      else pull.p *= .85;                                    // yay gibi geri döner
+      if (pull.p >= 1) makeCube();
+      else if ((!f.seen && pull.p < .02) || (f.seen && f.y > pull.y + 60)) pull = hover = null;
+    }
+  } else {
+    const p = onScreen(), over = f.seen && dist(f, p) < box.s * p.k * .75;
+    if (!over) { lock = null; hover = null; }
+    if (!grab) {
+      if (over && f.pinch) startGrab('pinch');
+      else if (over && !lock) {
+        hover = hover || { t: now };
+        if (now - hover.t > 500) startGrab('dwell');
+      }
+    } else if (!f.seen || (grab.by !== 'dwell' && !f.pinch)) { grab = hover = null; lock = true; }
+    else {
+      // El kameraya yaklaşınca küp öne, uzaklaşınca arkaya gider
+      box.z += (clamp(grab.z + (f.size / grab.size - 1) * 500, -900, 300) - box.z) * .15;
+      const k = onScreen().k;
+      const nx = (f.x + grab.dx - W / 2) / k, ny = (H / 2 - f.y - grab.dy) / k;
+      box.vy += (nx - box.x) * .0008; box.vx -= (ny - box.y) * .0008;
+      box.x = nx; box.y = ny;
+      if (grab.by === 'dwell') {                             // 1,2 sn sabit tut → bırak
+        if (!still || dist(f, still) > 14) still = { x: f.x, y: f.y, t: now };
+        else if (now - still.t > 1200) { grab = hover = null; lock = true; }
+      }
+    }
+    box.rx += box.vx; box.ry += box.vy; box.vx *= .93; box.vy *= .93;
+  }
+}
+
+/* ---------- Çizim ---------- */
+function path(pts, close) {
+  ctx.beginPath();
+  pts.forEach((p, i) => i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y));
+  if (close) ctx.closePath();
+}
+function dot(p, r, color) {
+  ctx.beginPath(); ctx.arc(p.x, p.y, r, 0, 7); ctx.fillStyle = color; ctx.fill();
+}
+function ring(p, t) {                                        // bekleme göstergesi
+  ctx.beginPath(); ctx.arc(p.x, p.y, 22, -1.57, -1.57 + 6.28 * clamp(t, 0, 1)); ctx.stroke();
+}
+function render(now) {
+  ctx.clearRect(0, 0, W, H);
+  ctx.lineCap = ctx.lineJoin = 'round'; ctx.lineWidth = 6; ctx.strokeStyle = '#ffd166';
+  strokes.forEach(s => { path(s.pts); ctx.stroke(); });
+  if (current) { path(current); ctx.stroke(); }
+
+  if (mode === 'filled' && !pull) {
+    path(corners(square), true); ctx.fillStyle = '#06d6a088'; ctx.fill(); ctx.stroke();
+    corners(square).forEach(c => dot(c, 11, '#fff'));
+  }
+  cube.visible = mode === 'cube' || !!pull;
+  if (pull) {                       // esneme: kare derinlik kazanır
+    const p = pull.p, d = Math.max(1, p * (square.w + square.h) / 2);
+    cube.scale.set(square.w * (1 - .12 * Math.sin(p * Math.PI)), square.h * (1 + .3 * Math.sin(p * Math.PI)), d);
+    cube.position.set(square.x - W / 2, H / 2 - square.y, -d / 2);
+    cube.rotation.set(p * .45, -p * .6, -square.ang * (1 - p));
+    if (finger.seen) { ctx.setLineDash([8, 10]); path([pull.c, finger]); ctx.stroke(); ctx.setLineDash([]); }
+  } else if (mode === 'cube') {
+    const age = (now - box.born) / 1000, wob = Math.sin(age * 18) * Math.exp(-age * 5) * .25;
+    const s = box.s * (grab ? 1.06 : 1);
+    cube.scale.set(s * (1 - wob), s * (1 + wob), s);
+    cube.position.set(box.x, box.y, box.z);
+    cube.rotation.set(box.rx, box.ry, 0);
+  }
+  renderer.render(scene, camera);
+
+  if (finger.seen) {                // yalnızca işaret parmağı imleci
+    dot(finger, 12, grab || pull ? '#06d6a0' : current ? '#ef476f' : '#ffffffcc');
+    dot(finger, 4, '#14213d');
+    ctx.strokeStyle = '#fff'; ctx.lineWidth = 4;
+    if (hover && !grab && !pull) ring(finger, (now - hover.t) / (mode === 'cube' ? 500 : 350));
+    if (current && still) ring(finger, (now - still.t) / 900);
+  }
+  const text = {
+    draw: ['Çizim', 'İşaret parmağın açık, diğerleri kapalıyken çiz. Durunca ya da elini açınca çizgi düzleşir.'],
+    filled: ['Kare doldu', pull ? 'Yukarı çekmeye devam et: %' + Math.round(pull.p * 100) : 'Bir köşede kısa süre bekle, sonra yukarı çek.'],
+    cube: ['3B küp: tut ve taşı', grab ? (grab.by === 'dwell' ? 'Bırakmak için sabit tut.' : 'Bırakmak için parmaklarını aç.') : 'Küpün üstünde bekle ya da çimdik yap.']
+  }[mode];
+  if ($('mode').textContent !== text[0]) $('mode').textContent = text[0];
+  if ($('hint').textContent !== text[1]) $('hint').textContent = text[1];
+}
+(function loop(now) { update(now); render(now); requestAnimationFrame(loop); })(performance.now());
+
+/* ---------- MediaPipe Hands + kamera ---------- */
+let hands, stream = null, starting = false;
+function onResults(res) {
+  if (!stream) return;
+  const lm = res.multiHandLandmarks && res.multiHandLandmarks[0];
+  if (!lm) { finger.seen = finger.draw = finger.pinch = false; return; }
+  // object-fit: cover kırpmasını ve aynalamayı hesaba kat
+  const vw = video.videoWidth, vh = video.videoHeight, k = Math.max(W / vw, H / vh);
+  const px = i => ({ x: (1 - lm[i].x) * vw * k + (W - vw * k) / 2, y: lm[i].y * vh * k + (H - vh * k) / 2 });
+  const tip = px(8), wrist = px(0), size = dist(wrist, px(9)) || 1;
+  const open = (t, p) => dist(px(t), wrist) > dist(px(p), wrist) * 1.15;
+  // Uyarlamalı yumuşatma: yavaşken titreme süzülür, hızlıyken gecikme azalır
+  const a = finger.seen ? clamp(dist(tip, finger) / 70, .25, .85) : 1;
+  finger.x += (tip.x - finger.x) * a; finger.y += (tip.y - finger.y) * a;
+  finger.size = finger.seen ? finger.size + (size - finger.size) * .3 : size;
+  finger.draw = open(8, 6) && !open(12, 10) && !open(16, 14) && !open(20, 18);
+  finger.pinch = dist(px(4), tip) / size < (finger.pinch ? .55 : .35);
+  finger.seen = true;
+}
+async function toggleCamera() {
+  if (starting) return;
+  if (stream) {
+    stream.getTracks().forEach(t => t.stop());
+    stream = video.srcObject = null; finger.seen = false;
+    $('bCam').textContent = 'Kamerayı başlat (V)';
+    return;
+  }
+  starting = true; $('bCam').textContent = 'Açılıyor…';
+  try {
+    if (!hands) {
+      hands = new Hands({ locateFile: f => 'https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/' + f });
+      hands.setOptions({ maxNumHands: 1, modelComplexity: 1, minDetectionConfidence: .6, minTrackingConfidence: .5 });
+      hands.onResults(onResults);
+    }
+    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: 1280, height: 720 }, audio: false });
+    video.srcObject = stream; await video.play();
+    $('bCam').textContent = 'Kamerayı durdur (V)';
+    const mine = stream;
+    (async function track() {
+      if (stream !== mine) return;
+      try { await hands.send({ image: video }); }
+      catch (e) { console.error(e); alert('El takibi çalışmadı. İnternet bağlantını kontrol edip sayfayı yenile.'); return toggleCameraOff(); }
+      requestAnimationFrame(track);
+    })();
+  } catch (e) {
+    toggleCameraOff();
+    alert('Kamera açılamadı (' + e.message + '). Kamera iznini ver; sayfayı https veya localhost üzerinden aç.');
+  } finally { starting = false; }
+}
+function toggleCameraOff() {
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = video.srcObject = null; finger.seen = false;
+  $('bCam').textContent = 'Kamerayı başlat (V)';
+}
+
+/* ---------- Fare / dokunmatik ile test (parmağı taklit eder) ---------- */
+function point(e) { finger.x = e.clientX; finger.y = e.clientY; finger.seen = true; }
+cv.addEventListener('pointerdown', e => {
+  cv.setPointerCapture(e.pointerId); point(e); finger.draw = finger.pinch = true; lock = null;
+});
+cv.addEventListener('pointermove', e => { if (finger.draw || !stream) point(e); });
+const up = () => {
+  finger.draw = finger.pinch = false;
+  if (!stream) finger.seen = false;
+  finishStroke(); grab = null;
+  if (pull) pull = hover = null;
+};
+cv.addEventListener('pointerup', up);
+cv.addEventListener('pointercancel', up);
+cv.addEventListener('wheel', e => { if (box) box.z = clamp(box.z - e.deltaY, -900, 300); });
+
+/* ---------- Butonlar ve kısayollar ---------- */
+function straighten() {
+  if (current) return finishStroke();
+  if (mode !== 'draw') reset();
+  const raw = strokes.find(s => s.raw);
+  if (raw) { strokes = strokes.filter(s => s !== raw); current = raw.pts; return finishStroke(); }
+  // Test: önce titrek bir kare çizgisi ekle, ikinci basışta düzleşsin
+  const r = Math.min(W, H) * .16, q = [[-1, -1], [1, -1], [1, 1], [-1, 1], [-1, -1]], pts = [];
+  for (let i = 0; i < 4; i++) for (let t = 0; t < 1; t += .04) pts.push({
+    x: W / 2 + r * (q[i][0] + (q[i + 1][0] - q[i][0]) * t) + Math.sin(t * 25) * 5,
+    y: H / 2 + r * (q[i][1] + (q[i + 1][1] - q[i][1]) * t) + Math.cos(t * 21) * 5 });
+  pts.push({ ...pts[0] });
+  strokes.push({ pts, raw: true });
+}
+const actions = { v: toggleCamera, s: straighten, k: () => makeSquare(), c: makeCube, r: reset };
+Object.entries({ bCam: 'v', bLine: 's', bSquare: 'k', bCube: 'c', bReset: 'r' })
+  .forEach(([id, key]) => $(id).onclick = e => { e.target.blur(); actions[key](); });
+addEventListener('keydown', e => {
+  if (e.code === 'Space') { e.preventDefault(); spaceDown = true; }
+  else if (!e.repeat && !e.ctrlKey && !e.metaKey) actions[e.key.toLowerCase()]?.();
+});
+addEventListener('keyup', e => { if (e.code === 'Space') spaceDown = false; });
+</script>
+</body>
+</html>
