@@ -11,7 +11,7 @@ html,body{height:100%;background:#14213d;color:#fdf0d5;font:700 14px "Courier Ne
 body{display:flex;flex-direction:column;padding-bottom:env(safe-area-inset-bottom)}
 #stage{flex:1;position:relative;min-height:0;overflow:hidden}
 video,canvas{position:absolute;inset:0;width:100%;height:100%}
-video{object-fit:cover;transform:scaleX(-1);filter:brightness(.75)}
+video{object-fit:cover;transform:scaleX(-1)}
 canvas{image-rendering:pixelated;touch-action:none}
 #msg{position:absolute;left:8px;right:8px;top:48px;text-align:center;pointer-events:none;text-shadow:2px 2px #000}
 nav{display:flex;flex-wrap:wrap;gap:6px;padding:8px;justify-content:center}
@@ -28,6 +28,7 @@ button.on{background:#f4a259;color:#14213d}
 <nav>
   <button id="cam">Kamera Başlat</button>
   <button id="learn">Arka planı öğren</button>
+  <button id="ht">El takibi: kapalı</button>
   <button id="reset">Sıfırla</button>
   <button data-mode="draw" class="on">Çiz</button>
   <button data-mode="finger">Parmak engeli</button>
@@ -72,15 +73,16 @@ function dust(x,y,color,n){
 }
 
 /* ---------- Katı cisim sorguları ---------- */
-function solidAt(x,y){
-  if(y>=groundY) return true;
-  if(x<0||x>=W||y<0) return false;
-  return mask[(y/C|0)*cols+(x/C|0)]===1;
-}
-function blocked(x,y){               // karakter kutusu: 10 x 22
-  for(const dx of [-5,0,5])
-    for(const dy of [1,6,11,16,22]) if(solidAt(x+dx,y-dy)) return true;
-  return false;
+/* Sadece ÜST yüzeyler: [yMin,yMax] aralığındaki en yüksek basılabilir nokta */
+function surf(x,yMin,yMax){
+  let best=yMax>=groundY?groundY:null;
+  for(const dx of [-4,0,4]){
+    const i=(x+dx)/C|0;
+    if(i<0||i>=cols) continue;
+    for(let j=Math.max(0,Math.ceil(yMin/C));j<rows&&j*C<=yMax;j++)
+      if(mask[j*cols+i]){ if(best===null||j*C<best) best=j*C; break; }
+  }
+  return best;
 }
 /* Kalın çizgi (kapsül) biçiminde hücre doldurur */
 function capsule(grid,x1,y1,x2,y2,r){
@@ -95,7 +97,7 @@ function capsule(grid,x1,y1,x2,y2,r){
 }
 
 /* ---------- Kamera, nesne algılama, el takibi ---------- */
-let stream=null, hands=null, handBusy=false, handSeen=0, lastScan=0;
+let stream=null, hands=null, handBusy=false, handSeen=0, lastScan=0, lastHand=0, handOn=false;
 const off=document.createElement("canvas"), og=off.getContext("2d",{willReadFrequently:true});
 
 /* object-fit:cover + ayna dönüşümü */
@@ -137,7 +139,7 @@ function scan(){
 function setupHands(){
   if(hands||!window.Hands) return;
   hands=new Hands({locateFile:f=>"https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/"+f});
-  hands.setOptions({maxNumHands:2,modelComplexity:0,minDetectionConfidence:.6,minTrackingConfidence:.5});
+  hands.setOptions({maxNumHands:1,modelComplexity:0,minDetectionConfidence:.6,minTrackingConfidence:.5});
   hands.onResults(res=>{
     hand.fill(0); handSeen=performance.now();
     if(!stream) return;
@@ -159,77 +161,88 @@ async function toggleCamera(){
   }
   btn.disabled=true;
   try{
-    stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:"user",width:{ideal:640},height:{ideal:480}},audio:false});
+    stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:"user",width:{ideal:320},height:{ideal:240}},audio:false});
     video.srcObject=stream; await video.play();
     btn.textContent="Kamera Durdur";
     learnAt=performance.now()+3000;
-    try{setupHands();}catch(e){console.warn("El takibi açılamadı",e);}
+    try{if(handOn)setupHands();}catch(e){console.warn("El takibi açılamadı",e);}
   }catch(e){
     $("msg").textContent="Kamera açılamadı. İzin ver ve sayfayı https ya da localhost üzerinden aç.";
   }
   btn.disabled=false;
 }
 function sendHands(){
-  if(!hands||!stream||handBusy||video.readyState<2) return;
+  if(!handOn||!hands||!stream||handBusy||video.readyState<2) return;
   handBusy=true;
   hands.send({image:video}).catch(e=>{console.warn(e);hands=null;hand.fill(0);}).finally(()=>handBusy=false);
 }
 
 /* ---------- Güncelleme ---------- */
+const SPEED=42;
+let raw=new Uint8Array(0), nextReward=0;
 function buildMask(now){
-  stamps=stamps.filter(s=>s.until>now);
+  stamps=stamps.filter(s=>s.until>now&&Math.max(s.x1,s.x2)>-8);
   if(now-handSeen>500) hand.fill(0);
-  for(let k=0;k<mask.length;k++) mask[k]=hand[k]||objHeat[k]>.55?1:0;
-  for(const s of stamps) capsule(mask,s.x1,s.y1,s.x2,s.y2,s.r);
-  if(finger) capsule(mask,finger.x-14,finger.y,finger.x+14,finger.y,8);
+  if(raw.length!==mask.length) raw=new Uint8Array(mask.length);
+  for(let k=0;k<raw.length;k++) raw[k]=hand[k]||objHeat[k]>.55?1:0;
+  for(const s of stamps) capsule(raw,s.x1,s.y1,s.x2,s.y2,s.r);
+  if(finger) capsule(raw,finger.x-14,finger.y,finger.x+14,finger.y,8);
+  // Her şeklin yalnızca üst sırası kalır; tek başına kalan gürültü hücreleri atılır
+  mask.fill(0);
+  for(let k=0;k<raw.length;k++){
+    const i=k%cols;
+    if(raw[k]&&!raw[k-cols]&&((i>0&&raw[k-1])||(i<cols-1&&raw[k+1]))) mask[k]=1;
+  }
 }
+const anySolid=from=>mask.some((v,k)=>v&&(k%cols)*C>=from);
 function update(dt){
   t+=dt;
-  // Yükselen cisim karakterin içine girerse onu yukarı taşı (asansör etkisi)
-  for(let n=0;n<6&&blocked(p.x,p.y);n++){p.y--;p.vy=Math.min(p.vy,0);}
-  const speed=42, nx=p.x+speed*dt;
-  let moved=false;
-  p.state="run";
-  if(!blocked(nx,p.y)){p.x=nx;moved=true;}
+  // Dünya sonsuza kadar sola akar
+  const flow=SPEED*dt;
+  dist+=flow/12; p.anim+=dt*10;
+  for(const s of stamps){s.x1-=flow;s.x2-=flow;}
+  for(const r of rewards) r.x-=flow;
+  rewards=rewards.filter(r=>r.x>-10);
+  nextReward-=flow;
+  if(nextReward<=0){
+    rewards.push({x:W+10,y:groundY-14-Math.random()*150,type:Math.random()*3|0});
+    nextReward=45+Math.random()*50;
+  }
+  // Kameradaki eşyaya doğru ilerler; önü boşsa eski yerine süzülür
+  if(anySolid(p.x-6)) p.x=Math.min(W*.75,p.x+flow);
+  else if(p.x>W*.3&&!anySolid(p.x-20)) p.x-=25*dt;
+
+  // Önde yüksek bir yüzey varsa zıpla
+  if(p.ground){
+    const a=surf(p.x+9,p.y-55,p.y-15);
+    if(a!==null){p.vy=-Math.sqrt(1300*(p.y-a+8));p.ground=false;}
+  }
+  const was=p.ground; p.ground=false;
+  // Alçak basamak veya yükselen parmak: yukarı taşı
+  const step=p.vy>=0?surf(p.x,p.y-14,p.y-1):null;
+  if(step!==null){p.y=step;p.vy=0;p.ground=true;}
   else{
-    // 1) basamak çık  2) zıpla  3) yüksek duvara tırman
-    let step=0;
-    for(let s=1;s<=13;s++) if(!blocked(nx,p.y-s)){step=s;break;}
-    if(step){p.x=nx;p.y-=step;moved=true;}
-    else if(p.ground&&!blocked(nx+4,p.y-42)&&!blocked(p.x,p.y-30)){p.vy=-250;p.ground=false;}
-    else if(!p.ground&&p.vy<0){/* zıplarken duvarı aşmayı bekle */}
-    else if(!blocked(p.x,p.y-1.5)){p.y-=45*dt;p.vy=0;p.state="climb";}
-    else p.state="idle";
-  }
-  if(p.state!=="climb"){
     p.vy=Math.min(p.vy+650*dt,300);
-    let left=p.vy*dt;
-    const was=p.ground; p.ground=false;
-    while(Math.abs(left)>0){
-      const s=Math.sign(left)*Math.min(1,Math.abs(left));
-      if(blocked(p.x,p.y+s)){
-        if(s>0){p.ground=true;if(!was&&p.vy>120)dust(p.x,p.y,"#e9d8a6",10);}
-        p.vy=0;break;
-      }
-      p.y+=s;left-=s;
-    }
-    if(!p.ground) p.state=p.vy<0?"jump":"fall";
+    const ny=p.y+p.vy*dt;
+    const land=p.vy>=0?surf(p.x,p.y-1,ny):null;
+    if(land!==null){
+      if(!was&&p.vy>120) dust(p.x,land,"#e9d8a6",8);
+      p.y=land;p.vy=0;p.ground=true;
+    }else p.y=ny;
   }
-  if(moved){
-    dist+=speed*dt/12; p.anim+=dt*10;
-    if(p.ground&&Math.random()<dt*9) dust(p.x-5,p.y,"#c9b98f",1);
-  }
-  if(p.x>W+8){p.x=-8;score+=25;rewards=[];spawn(5);}   // sonsuz akış: yeni etap
+  p.state=p.ground?"run":p.vy<0?"jump":"fall";
+  if(p.ground&&Math.random()<dt*7) dust(p.x-5,p.y,"#c9b98f",1);
+
   maxH=Math.max(maxH,(groundY-p.y)/12);
   rewards=rewards.filter(r=>{
-    if(Math.abs(r.x-p.x)<11&&r.y>p.y-28&&r.y<p.y+5){
+    if(Math.abs(r.x-p.x)<11&&r.y>p.y-32&&r.y<p.y+5){
       count++;score+=[10,30,20][r.type];
-      dust(r.x,r.y,["#ffd23f","#5ce1e6","#ff6bcb"][r.type],14);
+      dust(r.x,r.y,["#ffd23f","#5ce1e6","#ff6bcb"][r.type],10);
       return false;
     }
     return true;
   });
-  for(const q of parts){q.x+=q.vx*dt;q.y+=q.vy*dt;q.vy+=90*dt;q.life-=dt;}
+  for(const q of parts){q.x+=q.vx*dt-flow;q.y+=q.vy*dt;q.vy+=90*dt;q.life-=dt;}
   parts=parts.filter(q=>q.life>0);
 }
 
@@ -302,13 +315,13 @@ function draw(){
       R("#243b5e",x,groundY-(h|0),4,h|0);
     }
   }
-  // Katı hücreler: üst yüzey çimenli, içi yarı saydam
-  for(let j=0;j<rows;j++) for(let i=0;i<cols;i++) if(mask[j*cols+i]){
-    R("rgba(244,162,89,.45)",i*C,j*C,C,C);
-    if(!j||!mask[(j-1)*cols+i]){R("#b5e48c",i*C,j*C,C,2);R("#52b69a",i*C+2,j*C+2,2,1);}
+  // Yalnızca üst yüzeyler çizilir
+  for(let k=0;k<mask.length;k++) if(mask[k]){
+    const x=k%cols*C, y=(k/cols|0)*C;
+    R("#b5e48c",x,y,C,3); R("#52b69a",x,y+3,C,2);
   }
   R("#5a3418",0,groundY,W,H-groundY);R("#76c893",0,groundY,W,3);
-  for(let x=0;x<W;x+=12) R("#8a5a2b",x+3,groundY+8,4,2);
+  for(let x=-(dist*12%12);x<W;x+=12) R("#8a5a2b",x+3,groundY+8,4,2);
   rewards.forEach(drawReward);
   for(const q of parts) R(q.color,q.x|0,q.y|0,2,2);
   drawHero();
@@ -345,6 +358,12 @@ $("learn").onclick=()=>{
   else $("msg").textContent="Önce kamerayı başlat.";
 };
 $("reset").onclick=reset;
+$("ht").onclick=()=>{
+  handOn=!handOn; hand.fill(0);
+  if(handOn&&stream) setupHands();
+  $("ht").textContent="El takibi: "+(handOn?"açık":"kapalı");
+  $("ht").classList.toggle("on",handOn);
+};
 $("addR").onclick=()=>spawn(1);
 $("addB").onclick=()=>{
   const x=Math.min(W-30,p.x+50+Math.random()*60), y=groundY-10-Math.random()*60;
@@ -358,7 +377,8 @@ document.querySelectorAll("[data-mode]").forEach(b=>b.onclick=()=>{
 let prev=performance.now();
 function loop(now){
   const dt=Math.min(.033,Math.max(0,(now-prev)/1000)); prev=now;
-  if(stream&&video.readyState>=2&&now-lastScan>66){lastScan=now;scan();sendHands();}
+  if(stream&&video.readyState>=2&&now-lastScan>100){lastScan=now;scan();}
+  if(stream&&now-lastHand>180){lastHand=now;sendHands();}
   buildMask(now); update(dt); draw();
   requestAnimationFrame(loop);
 }
